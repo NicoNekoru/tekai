@@ -37,19 +37,21 @@ The executable embeds a pinned set of packages, fonts, maps, the LaTeX format,
 and a BibTeX implementation. It extracts its bundled data into the engine
 cache on first use, without network access or a helper program. File lookup
 uses project files, explicit search paths, standard personal/site addition
-trees, and the bundle. It never invokes `kpsewhich` or imports a system
+trees, the bundle, and packages installed with Tekai. It never invokes
+`kpsewhich` or imports a system
 distribution's kernel or format. See the
 [package manifest](../runtime/packages.lock.json) for the bundled set.
 
-This is not every CTAN package or every TeX auxiliary program. Supply extra
-package files through `TEXINPUTS`. Unsupported auxiliary workflows fail by
-default; `--external-tools` explicitly enables installed compatibility tools.
+Use `tekai install` or supply extra package files through `TEXINPUTS`.
+Unsupported auxiliary workflows fail by default. The `--external-tools` flag
+explicitly enables installed compatibility tools.
 
 ## Commands
 
 | Command | Behavior |
 | --- | --- |
 | `init [PATH]` | Create a complete default config at `PATH` (default `tekai.toml`); use `--force` to replace one. |
+| `install [--local] PACKAGE ...` | Download missing runtime packages or link files that already exist on your device. |
 | `locate NAME` | Resolve a native TeX input and print its absolute path. Add `--report-json` for its source and search paths. |
 | `build MAIN` | Compile a root TeX document. |
 | `check MAIN` | Lint `MAIN` and its referenced TeX source graph, then build if lint passes; add `--fix` to apply safe fixes first. |
@@ -61,6 +63,48 @@ default; `--external-tools` explicitly enables installed compatibility tools.
 `build`, `check`, and `watch` share the build flags. `check`, `watch`, `lint`,
 and `format` also accept `--allow-warnings` or `--fail-on-warnings`. Warnings
 fail by default. `--allow-warnings` is the convenient interactive setting.
+
+## Installing packages
+
+The native direct runner in `build`, `check`, and `watch` prompts when LaTeX
+reports a missing `.sty`, `.cls`, or `.ldf` file. Choose `y` to download from
+CTAN, `local` to link a matching file, or press Enter to keep the original
+error. Tekai retries the build after each installation. If another required
+package is missing, it asks separately. Each name is offered once per build.
+Optional probes and successful builds never trigger a download.
+
+Both standard input and standard error must be terminals. Quiet builds, JSON
+reports, and library calls do not prompt. For CI or offline work, prepare the
+required files explicitly before building.
+
+```sh
+tekai install lipsum memoir.cls
+tekai install babel english.ldf
+tekai install --local ~/styles/myjournal.sty
+tekai locate myjournal.sty --report-json
+```
+
+Use the filename that LaTeX requests. A bare name implies `.sty`. If lookup
+already finds the file, Tekai reuses it. With `--local`, Tekai creates a
+symbolic link and follows edits to the original. Keep the original in place.
+For a directory of related local files, use `TEXINPUTS="/path/to/styles//:"`
+to keep the normal defaults. Only install or link packages you trust.
+
+Tekai uses `/usr/bin/curl` over HTTPS to fetch the TeX Live index from CTAN
+and keeps a compressed filename index for 24 hours. It verifies the runtime
+archive's SHA-512 checksum against the index before installing the files.
+It skips manuals, sources and program binaries, then discards the archive.
+The installed files persist under `~/Library/Application Support/tekai/packages`
+on macOS. Remove a package directory or local symlink there to uninstall it.
+`tekai clean` only removes build output.
+
+The package store is searched after the pinned bundle. It appears as
+`tekai-packages` in `locate` reports. Bundled mode and explicit search paths
+that exclude the defaults also disable the install prompt. The pinned format
+still determines kernel and hyphenation support. Some packages need additional
+language files, font configuration, or external programs. For example, use
+`\usepackage[auto-lang=false]{lipsum}` to turn off automatic language switching
+when working without language packages.
 
 ## Shared packages and lookup diagnostics
 
@@ -99,8 +143,9 @@ then trailing, then doubled separator. A path without an empty element replaces
 defaults. `TEXINPUTS_pdflatex` takes precedence over `TEXINPUTS`. Tekai does not
 read arbitrary system `texmf.cnf` files or expand named-user tildes.
 
-Set `TEKAI_TEXMF_MODE=bundled` in `[build.env]` to disable automatic shared
-trees while retaining explicit paths. The default mode is `shared`.
+Set `TEKAI_TEXMF_MODE=bundled` in `[build.env]` to disable shared trees
+and the Tekai package store while retaining explicit paths. The default mode
+is `shared`.
 
 ## Final builds
 

@@ -317,7 +317,18 @@ fn with_candidate_names<T>(
     if let Some(found) = visit(name) {
         return Some(found);
     }
-    if Path::new(name).extension().is_some() {
+    if let Some(extension) = Path::new(name).extension() {
+        // A dot can be part of a TeX input basename. For example, lipsum
+        // requests "lipsum.ltd" and ships "lipsum.ltd.tex". Keep the exact
+        // match above and never add a second suffix to known TeX inputs.
+        if format == KPSE_TEX_FORMAT
+            && !matches!(
+                extension.to_str(),
+                Some("tex" | "sty" | "cls" | "fd" | "aux" | "bbl" | "def" | "clo" | "ldf")
+            )
+        {
+            return visit(&format!("{name}.tex"));
+        }
         return None;
     }
 

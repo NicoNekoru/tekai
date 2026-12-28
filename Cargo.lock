@@ -646,6 +646,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1178,14 +1187,18 @@ version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
+ "flate2",
  "glob",
+ "lzma-rust2",
  "notify",
  "proptest",
  "rustix",
  "serde",
  "serde-pickle",
  "serde_json",
+ "sha2",
  "signal-hook",
+ "tar",
  "tectonic_bridge_core",
  "tectonic_engine_bibtex",
  "tectonic_io_base",

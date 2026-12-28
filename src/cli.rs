@@ -27,6 +27,8 @@ pub enum Command {
     Clean(CleanArgs),
     /// Create a complete tekai.toml with the default settings.
     Init(InitArgs),
+    /// Install missing LaTeX packages from CTAN or link local files for reuse.
+    Install(InstallArgs),
     /// Show where the native engine finds a package, font, or bibliography file.
     Locate(LocateArgs),
     /// Lint TeX sources for structural and style issues.
@@ -37,6 +39,20 @@ pub enum Command {
     Check(CheckArgs),
     /// Watch dependencies and rebuild after relevant changes.
     Watch(WatchArgs),
+}
+
+#[derive(Debug, Args, Clone)]
+#[command(
+    after_help = "EXAMPLES:\n  tekai install blindtext lipsum.sty\n  tekai install memoir.cls\n  tekai install --local ~/styles/mine.sty"
+)]
+pub struct InstallArgs {
+    /// Package filenames (.sty by default, .cls or .ldf) or paths with --local.
+    #[arg(required = true)]
+    pub packages: Vec<String>,
+
+    /// Link existing .sty, .cls, or .ldf files in place, without copying or downloading.
+    #[arg(long)]
+    pub local: bool,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -313,7 +329,7 @@ pub struct BuildFlags {
     #[arg(long)]
     pub print_command: bool,
 
-    /// Suppress TeX engine and auxiliary-tool output.
+    /// Suppress TeX engine and auxiliary-tool output and missing-package prompts.
     #[arg(short, long)]
     pub quiet: bool,
 }

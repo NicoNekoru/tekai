@@ -63,10 +63,12 @@ fn run_cli(arguments: impl IntoIterator<Item = OsString>) -> Result<()> {
     drop(parsing);
     enable_embedded_engine_runner()?;
     tekai::process_runner::enable_cli_cancellation();
+    tekai::packages::enable_cli_prompts();
     match cli.command {
         Command::Build(args) => run_build(args, build_flag_sources),
         Command::Clean(args) => run_clean(args),
         Command::Init(args) => run_init(args),
+        Command::Install(args) => tekai::packages::install(args),
         Command::Locate(args) => run_locate(args),
         Command::Lint(args) => run_lint(args),
         Command::Format(args) => run_format(args),
