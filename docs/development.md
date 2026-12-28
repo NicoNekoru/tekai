@@ -350,6 +350,15 @@ per invocation. Investigate
 heap-tool warnings by ownership and repeated live measurements rather than
 treating every at-exit allocation as a growing leak.
 
+The Type 1 subsetter reads built-in encodings one physical line at a time.
+The 256 slots share immutable glyph names during edits. Overlapping copies
+read the original slots, and assigning `.notdef` clears the previous name.
+The subset preserves each character code for a used glyph. Font descriptors
+keep the final names until all shared font dictionaries have written their
+ToUnicode maps. The invocation arena handles cleanup on an early exit.
+Run `cargo test -p tekai-engine --locked type1` to exercise the parser and
+inspect the resulting font and Unicode mappings in a generated PDF.
+
 Preview snapshots reuse unchanged source bytes only with a matching file
 identity, change time, size and modification time. Reads validate metadata
 before and after capture; missing identity information forces a reread.

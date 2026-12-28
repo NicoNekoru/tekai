@@ -5,16 +5,16 @@
 //! before replacing any target, so self-copy and overlapping copies preserve
 //! the original source values.
 //!
-//! This module is prepared but intentionally not registered in `lib.rs`. Later
-//! wiring can keep this owner through all font consumers, or export final names
-//! into the translated allocator until descriptor ownership is migrated. A
-//! Rust-owned CString or Rc must never enter `allocation::free`.
+//! The font descriptor owns the exported names until every font dictionary
+//! sharing it has written its ToUnicode map. The invocation arena covers
+//! early exits. A Rust-owned CString or Rc never enters `allocation::free`.
 //! https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf
 
 #![warn(clippy::all)]
 
 use crate::allocation;
-use crate::backend_parse::checked_span;
+use crate::backend_grammar::{encoding_assignment, encoding_copy, encoding_interval};
+use crate::backend_parse::{checked_span, FieldError};
 use std::ffi::{c_char, CStr, CString};
 use std::mem::{self, size_of};
 use std::ptr::{self, NonNull};
@@ -46,6 +46,23 @@ fn slot(index: i32) -> Result<usize, EncodingError> {
         .ok()
         .filter(|&index| index < SLOTS)
         .ok_or(EncodingError::Index)
+}
+
+fn field<T>(result: Result<T, FieldError>) -> Result<Option<T>, &'static CStr> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(FieldError::NoMatch) => Ok(None),
+        Err(FieldError::Overflow) => Err(c"invalid pfb, integer field out of range"),
+    }
+}
+
+fn after<'a>(
+    line: &'a [u8],
+    suffix: &[u8],
+    missing: &'static CStr,
+) -> Result<&'a [u8], &'static CStr> {
+    let at = memchr::memmem::find(line, suffix).ok_or(missing)?;
+    Ok(&line[at + suffix.len()..])
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,7 +100,10 @@ fn literal_whitespace(byte: u8) -> bool {
 
 fn literal_regular(byte: u8) -> bool {
     !literal_whitespace(byte)
-        && !matches!(byte, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+        && !matches!(
+            byte,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
 }
 
 /// Borrow tokens from one exact, initialized, normalized physical-line span.
@@ -134,7 +154,10 @@ impl<'a> LiteralLine<'a> {
     }
 
     fn skip_horizontal_whitespace(&mut self) {
-        while self.current().is_some_and(|byte| byte != b'\n' && literal_whitespace(byte)) {
+        while self
+            .current()
+            .is_some_and(|byte| byte != b'\n' && literal_whitespace(byte))
+        {
             self.at += 1;
         }
     }
@@ -146,7 +169,10 @@ impl<'a> LiteralLine<'a> {
                 return;
             }
             self.at += 1;
-            while self.current().is_some_and(|byte| byte != b'\n' && byte != 12) {
+            while self
+                .current()
+                .is_some_and(|byte| byte != b'\n' && byte != 12)
+            {
                 self.at += 1;
             }
         }
@@ -228,6 +254,78 @@ impl Default for Type1Encoding {
 impl Type1Encoding {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Consume the initialized part of a literal vector on this line. Names
+    /// must be owned before the reader reuses or grows its buffer.
+    pub(crate) fn literal_line(
+        &mut self,
+        bytes: &[u8],
+        next: &mut i32,
+    ) -> Result<bool, &'static CStr> {
+        let mut line = LiteralLine::new(bytes).map_err(LiteralError::message)?;
+        while let Some(step) = line.next_step().map_err(LiteralError::message)? {
+            match step {
+                LiteralStep::Name(name) => {
+                    if *next == SLOTS as i32 {
+                        return Err(c"encoding vector contains more than 256 names");
+                    }
+                    self.assign(*next, name).map_err(EncodingError::message)?;
+                    *next += 1;
+                }
+                LiteralStep::NextLine => break,
+                LiteralStep::End => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Apply the supported dup operations, leaving the usual array initializer
+    /// alone (all slots already start as .notdef). Keep the backend's bounded
+    /// word and numeric grammars, but never advance outside the current line.
+    pub(crate) fn program_line(&mut self, bytes: &[u8]) -> Result<bool, &'static CStr> {
+        let line = bytes
+            .strip_suffix(b"\n")
+            .ok_or(c"invalid pfb, unterminated encoding line")?;
+        let mut rest = line.split(|&b| b == b'%').next().unwrap_or_default();
+        loop {
+            rest = rest.trim_ascii_start();
+            if rest.is_empty() {
+                return Ok(false);
+            }
+            if rest.trim_ascii_end() == b"def" {
+                return Ok(true);
+            }
+            if let Some(op) =
+                field(encoding_assignment(rest))?.filter(|op| op.name.starts_with(b"/"))
+            {
+                rest = after(rest, b" put", c"invalid pfb, no put found in dup")?;
+                self.assign(op.index, &op.name[1..])
+                    .map_err(EncodingError::message)?;
+            } else if let Some(op) = field(encoding_copy(rest))? {
+                rest = after(
+                    rest,
+                    b" get put",
+                    c"invalid pfb, no get put found in dup dup",
+                )?;
+                self.copy(op.source, op.target)
+                    .map_err(EncodingError::message)?;
+            } else if let Some(op) = field(encoding_interval(rest))? {
+                rest = after(
+                    rest,
+                    b" putinterval",
+                    c"invalid pfb, no putinterval found in dup dup",
+                )?;
+                self.copy_interval(op.source, op.count, op.target)
+                    .map_err(EncodingError::message)?;
+            } else {
+                let end = rest
+                    .iter()
+                    .position(u8::is_ascii_whitespace)
+                    .unwrap_or(rest.len());
+                rest = &rest[end..];
+            }
+        }
     }
 
     pub(crate) fn name(&self, code: u8) -> &CStr {
@@ -357,7 +455,7 @@ impl LegacyEncoding {
 
     /// Transfer the table and all named-slot allocations to existing backend
     /// ownership. The names remain live independently of Type1Encoding.
-    /// Descriptor wiring must retain them through later ToUnicode generation.
+    /// The descriptor retains them through later ToUnicode generation.
     pub(crate) fn into_raw(self) -> *mut *mut c_char {
         let table = self.table.as_ptr();
         mem::forget(self);
@@ -373,10 +471,7 @@ impl LegacyEncoding {
     /// Every slot must still hold `notdef` or its own distinct live allocation
     /// from `allocation`. No external references may outlive this owner, and
     /// `notdef` must be the same unowned sentinel used during export.
-    pub(crate) unsafe fn from_raw(
-        table: *mut *mut c_char,
-        notdef: *mut c_char,
-    ) -> Option<Self> {
+    pub(crate) unsafe fn from_raw(table: *mut *mut c_char, notdef: *mut c_char) -> Option<Self> {
         NonNull::new(table).map(|table| Self { table, notdef })
     }
 }
@@ -410,6 +505,72 @@ mod tests {
             encoding.assign(index as i32, name).unwrap();
         }
         encoding
+    }
+
+    #[test]
+    fn program_checks_ranges_and_suffixes_before_changing_a_slot() {
+        let mut names = abc();
+        for (line, expected) in [
+            (
+                b"dup 256 /bad put\n".as_slice(),
+                EncodingError::Index.message(),
+            ),
+            (
+                b"dup dup -1 exch 1 get put\n",
+                EncodingError::Index.message(),
+            ),
+            (
+                b"dup dup 0 exch 256 get put\n",
+                EncodingError::Index.message(),
+            ),
+            (
+                b"dup dup 1 256 getinterval 0 exch putinterval\n",
+                EncodingError::Interval.message(),
+            ),
+            (
+                b"dup dup 0 -1 getinterval 1 exch putinterval\n",
+                EncodingError::Interval.message(),
+            ),
+            (b"dup 0 /bad % put\n", c"invalid pfb, no put found in dup"),
+            (
+                b"dup dup 1 exch 0\n",
+                c"invalid pfb, no get put found in dup dup",
+            ),
+            (
+                b"dup dup 0 1 getinterval 1 exch\n",
+                c"invalid pfb, no putinterval found in dup dup",
+            ),
+            (
+                b"dup 2147483648 /bad put\n",
+                c"invalid pfb, integer field out of range",
+            ),
+        ] {
+            assert_eq!(names.program_line(line), Err(expected));
+        }
+        assert!(!names
+            .program_line(b"dup dup 0 256 getinterval 0 exch putinterval\n")
+            .unwrap());
+        assert!(names
+            .program_line(b"dup dup 256 0 getinterval 256 exch putinterval readonly def % done\n")
+            .unwrap());
+        assert_eq!(
+            [bytes(&names, 0), bytes(&names, 1), bytes(&names, 2)],
+            [b"A", b"B", b"C"]
+        );
+    }
+
+    #[test]
+    fn literal_limit_is_shared_across_lines_including_notdef() {
+        let mut names = Type1Encoding::new();
+        let mut next = 0;
+        let line = format!("{}\n", "/.notdef".repeat(255));
+        assert!(!names.literal_line(line.as_bytes(), &mut next).unwrap());
+        assert_eq!(
+            names.literal_line(b"/Z/extra] def\n", &mut next),
+            Err(c"encoding vector contains more than 256 names")
+        );
+        assert_eq!(names.name(255), c"Z");
+        assert_eq!(next, 256);
     }
 
     #[test]
@@ -464,10 +625,22 @@ mod tests {
     #[test]
     fn literal_line_and_closing_errors_are_bounded_and_do_not_join_tokens() {
         for bytes in [b"".as_slice(), b"/Name", b"/Name] def", b"% comment"] {
-            assert!(matches!(LiteralLine::new(bytes), Err(LiteralError::UnterminatedLine)));
+            assert!(matches!(
+                LiteralLine::new(bytes),
+                Err(LiteralError::UnterminatedLine)
+            ));
         }
-        assert!(matches!(LiteralLine::new(b"/One\n/Two\n"), Err(LiteralError::MultipleLines)));
-        for bytes in [b"]\n".as_slice(), b"] readonly\n", b"] defsuffix\n", b"] readonlydef\n", b"] %comment\n"] {
+        assert!(matches!(
+            LiteralLine::new(b"/One\n/Two\n"),
+            Err(LiteralError::MultipleLines)
+        ));
+        for bytes in [
+            b"]\n".as_slice(),
+            b"] readonly\n",
+            b"] defsuffix\n",
+            b"] readonlydef\n",
+            b"] %comment\n",
+        ] {
             let mut line = LiteralLine::new(bytes).unwrap();
             assert_eq!(line.next_step(), Err(LiteralError::InvalidClosing));
             assert_eq!(line.next_step().unwrap(), None);
@@ -478,8 +651,14 @@ mod tests {
             assert_eq!(line.next_step().unwrap(), None);
         }
         let mut complete_name = LiteralLine::new(b"/Name\n").unwrap();
-        assert_eq!(complete_name.next_step().unwrap(), Some(LiteralStep::Name(b"Name")));
-        assert_eq!(complete_name.next_step().unwrap(), Some(LiteralStep::NextLine));
+        assert_eq!(
+            complete_name.next_step().unwrap(),
+            Some(LiteralStep::Name(b"Name"))
+        );
+        assert_eq!(
+            complete_name.next_step().unwrap(),
+            Some(LiteralStep::NextLine)
+        );
     }
 
     #[test]
@@ -503,7 +682,10 @@ mod tests {
         assert_eq!(line.next_step().unwrap(), Some(LiteralStep::End));
         assert!(line.inspections <= 6 * input.len() + 32);
         for code in 0..SLOTS {
-            assert_eq!(encoding.name(code as u8).to_bytes(), &input[code * 4098 + 1..code * 4098 + 4097]);
+            assert_eq!(
+                encoding.name(code as u8).to_bytes(),
+                &input[code * 4098 + 1..code * 4098 + 4097]
+            );
         }
     }
 
@@ -523,7 +705,9 @@ mod tests {
     fn replacements_and_notdef_copies_release_unreferenced_names() {
         let mut encoding = Type1Encoding::new();
         for operation in 0..4096 {
-            encoding.assign(4, operation.to_string().as_bytes()).unwrap();
+            encoding
+                .assign(4, operation.to_string().as_bytes())
+                .unwrap();
             let old = Rc::downgrade(encoding.names[4].as_ref().unwrap());
             encoding.assign(4, b"replacement").unwrap();
             assert!(old.upgrade().is_none());
@@ -549,9 +733,10 @@ mod tests {
         }
         let shared = encoding.names[0].as_ref().unwrap();
         assert_eq!(Rc::strong_count(shared), SLOTS);
-        assert!(encoding.names.iter().all(|slot| {
-            Rc::ptr_eq(shared, slot.as_ref().unwrap())
-        }));
+        assert!(encoding
+            .names
+            .iter()
+            .all(|slot| { Rc::ptr_eq(shared, slot.as_ref().unwrap()) }));
         let weak = Rc::downgrade(shared);
         encoding.copy_interval(0, 255, 1).unwrap();
         assert_eq!(Rc::strong_count(encoding.names[0].as_ref().unwrap()), SLOTS);
@@ -566,10 +751,16 @@ mod tests {
     fn intervals_keep_original_values_in_both_overlap_directions() {
         let mut right = abc();
         right.copy_interval(0, 2, 1).unwrap();
-        assert_eq!([bytes(&right, 0), bytes(&right, 1), bytes(&right, 2)], [b"A", b"A", b"B"]);
+        assert_eq!(
+            [bytes(&right, 0), bytes(&right, 1), bytes(&right, 2)],
+            [b"A", b"A", b"B"]
+        );
         let mut left = abc();
         left.copy_interval(1, 2, 0).unwrap();
-        assert_eq!([bytes(&left, 0), bytes(&left, 1), bytes(&left, 2)], [b"B", b"C", b"C"]);
+        assert_eq!(
+            [bytes(&left, 0), bytes(&left, 1), bytes(&left, 2)],
+            [b"B", b"C", b"C"]
+        );
         let before = Rc::as_ptr(left.names[0].as_ref().unwrap());
         left.copy_interval(0, 256, 0).unwrap();
         assert_eq!(Rc::as_ptr(left.names[0].as_ref().unwrap()), before);
@@ -584,14 +775,33 @@ mod tests {
             assert_eq!(encoding.copy(index, 0), Err(EncodingError::Index));
             assert_eq!(encoding.copy(0, index), Err(EncodingError::Index));
         }
-        assert_eq!(encoding.assign(0, b"New\0name"), Err(EncodingError::InteriorNul));
+        assert_eq!(
+            encoding.assign(0, b"New\0name"),
+            Err(EncodingError::InteriorNul)
+        );
         for (source, count, target) in [
-            (255, 2, 0), (0, 2, 255), (-1, 1, 0), (0, -1, 0),
-            (0, 1, -1), (0, 257, 0), (257, 0, 0), (0, 0, 257),
+            (255, 2, 0),
+            (0, 2, 255),
+            (-1, 1, 0),
+            (0, -1, 0),
+            (0, 1, -1),
+            (0, 257, 0),
+            (257, 0, 0),
+            (0, 0, 257),
         ] {
-            assert_eq!(encoding.copy_interval(source, count, target), Err(EncodingError::Interval));
+            assert_eq!(
+                encoding.copy_interval(source, count, target),
+                Err(EncodingError::Interval)
+            );
         }
-        assert_eq!([bytes(&encoding, 0), bytes(&encoding, 1), bytes(&encoding, 2)], [b"A", b"B", b"C"]);
+        assert_eq!(
+            [
+                bytes(&encoding, 0),
+                bytes(&encoding, 1),
+                bytes(&encoding, 2)
+            ],
+            [b"A", b"B", b"C"]
+        );
         encoding.assign(3, b"").unwrap();
         assert_eq!(bytes(&encoding, 3), b"");
     }
@@ -605,14 +815,19 @@ mod tests {
             encoding.copy(0, 1).unwrap();
             encoding.assign(2, b"").unwrap();
             // The static sentinel outlives the exported table and every slot.
-            unsafe { encoding.export_legacy(notdef) }.unwrap().into_raw()
+            unsafe { encoding.export_legacy(notdef) }
+                .unwrap()
+                .into_raw()
         };
         // Ownership transfers exactly once, after the simulated descriptor's
         // last consumer. Rust name storage has already been dropped above.
         let exported = unsafe { LegacyEncoding::from_raw(raw, notdef) }.unwrap();
         unsafe {
             assert_eq!(CStr::from_ptr(*exported.as_ptr()).to_bytes(), b"Alpha");
-            assert_eq!(CStr::from_ptr(*exported.as_ptr().add(1)).to_bytes(), b"Alpha");
+            assert_eq!(
+                CStr::from_ptr(*exported.as_ptr().add(1)).to_bytes(),
+                b"Alpha"
+            );
             assert_ne!(*exported.as_ptr(), *exported.as_ptr().add(1));
             assert_eq!(CStr::from_ptr(*exported.as_ptr().add(2)).to_bytes(), b"");
             assert_ne!(*exported.as_ptr().add(2), notdef);
@@ -636,11 +851,17 @@ mod tests {
     }
 
     fn name_strategy() -> impl Strategy<Value = Vec<u8>> {
-        prop_oneof![Just(b".notdef".to_vec()), prop::collection::vec(1_u8..=255, 0..80)]
+        prop_oneof![
+            Just(b".notdef".to_vec()),
+            prop::collection::vec(1_u8..=255, 0..80)
+        ]
     }
 
     fn literal_name_strategy() -> impl Strategy<Value = Vec<u8>> {
-        prop::collection::vec(any::<u8>().prop_filter("regular PostScript name byte", |byte| literal_regular(*byte)), 0..128)
+        // Rejecting delimiters per byte exhausts proptest's rejection budget
+        // on full vectors. Sample the allowed alphabet directly.
+        let alphabet: Vec<_> = (0..=255).filter(|&byte| literal_regular(byte)).collect();
+        prop::collection::vec(prop::sample::select(alphabet), 0..128)
     }
 
     proptest! {
