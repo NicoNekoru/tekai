@@ -25,6 +25,7 @@ import tempfile
 
 import bundle_tex_runtime as bundle
 from owned_process import OwnedProcess
+from runtime_fixtures import document, math_document, math_text_matches
 
 REFERENCE = {
     "url": bundle.MIRROR + "/archive/pdftex.universal-darwin.tar.xz",
@@ -160,6 +161,9 @@ def _main():
             "shell_escape = f", "openout_any = a",
         ]) + "\n")
         cases = [(case, suffix, bundle.ROOT / "examples" / case) for case, suffix in CASES]
+        math_source = work / "math-source"
+        document(math_source, math_document(0))
+        cases.append(("math-build", "math", math_source))
         if args.images:
             from benchmark_runtime import png
             source = work / "transparent-images-source"
@@ -178,13 +182,20 @@ def _main():
             env = candidate_environment(work)
             run([args.engine.resolve(), "build", source / "main.tex",
                      "--out-dir", candidate, "--force", "--quiet"], env=env)
+            if case == "math-build":
+                # Exercise a real edit with prior state, then compare to a clean reference.
+                document(source, math_document(1))
+                build = json.loads(run([args.engine.resolve(), "build", source / "main.tex",
+                                        "--out-dir", candidate, "--report-json"], env=env))
+                if build["skipped"] or build["pdf_tex_runs"] < 1:
+                    raise ValueError("Math edit produced no new PDF")
             engine_cache = Path(env["TEKAI_ENGINE_CACHE"])
             tree = next(engine_cache.glob("texmf-*/texmf-dist"))
             require_current_runtime_cache(tree, engine_cache, report["bundle"], format_id)
             reference = work / case
             reference.mkdir()
             for path in candidate.iterdir():
-                if path.is_file() and path.suffix not in {".pdf", ".log", ".fls"}:
+                if case != "math-build" and path.is_file() and path.suffix not in {".pdf", ".log", ".fls"}:
                     shutil.copy2(path, reference / path.name)
             env = {
                 "PATH": "", "TEXMFCNF": str(work), "TEXMF": str(tree),
@@ -199,7 +210,10 @@ def _main():
                      "-halt-on-error", f"-output-directory={reference}", "main.tex"], cwd=source, env=env)
             left, right = candidate / "main.pdf", reference / "main.pdf"
             info = run([poppler["pdfinfo"], left]).decode()
-            text_matches = run([poppler["pdftotext"], left, "-"]) == run([poppler["pdftotext"], right, "-"])
+            text = run([poppler["pdftotext"], left, "-"])
+            text_matches = text == run([poppler["pdftotext"], right, "-"])
+            if case == "math-build" and not math_text_matches(text.decode(), 1):
+                raise ValueError("Expected 50 pages with the updated formula and text")
             with tempfile.TemporaryDirectory(prefix="runtime-parity-", dir=renders) as rendered:
                 rendered = Path(rendered)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -216,7 +230,7 @@ def _main():
             report["cases"].append(result)
             (target / "report.json").write_text(json.dumps(report, indent=2) + "\n")
             print(json.dumps({key: value for key, value in result.items() if key not in {"pdfinfo", "pdffonts"}}), flush=True)
-            if changed or not text_matches or len(pages) != len(references):
+            if changed or not text_matches or len(pages) != len(references) or (case == "math-build" and len(pages) != 50):
                 raise SystemExit("PDF parity failed; see target/runtime-parity/report.json")
 
 

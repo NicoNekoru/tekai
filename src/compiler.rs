@@ -12549,21 +12549,22 @@ fn recorded_inputs_with_owned_outputs(
         if !seen_paths.insert(path.clone()) {
             return Ok(());
         }
-        let canonical = canonical_or_original(&path);
-        if !main
-            .as_ref()
-            .is_some_and(|main| path_matches_canonical(&path, main))
-            && (owned_outputs.contains(&canonical)
-                || (path_is_under_cached_directory(&path, out_dir, out_dir_canonical.as_deref())
-                    && recorded_owned.contains(&canonical)))
-        {
+        // Classify this row against one resolution. Keep the lexical path for
+        // alias dependencies and resolve it independently when fingerprinting.
+        let resolved = path.canonicalize().ok();
+        let is_main = resolved.is_some() && resolved == main;
+        let in_output = match (&resolved, &out_dir_canonical) {
+            (Some(input), Some(output)) => input.starts_with(output),
+            _ => path.starts_with(out_dir),
+        };
+        let canonical = resolved.as_deref().unwrap_or(&path);
+        let sidecar = in_output && recorded_owned.contains(canonical);
+        let owned = sidecar || owned_outputs.contains(canonical);
+        if !is_main && owned {
             return Ok(());
         }
         append_input_alias_dependencies(&mut inputs, &path, &mut aliases)?;
-        let fingerprint = if main
-            .as_ref()
-            .is_some_and(|main| path_matches_canonical(&path, main))
-        {
+        let fingerprint = if is_main {
             fingerprint_raw_tex_path_reusing(&path, Some(previous), root_mode)?
         } else if is_tex_like_source_input(&path) {
             fingerprint_raw_tex_path_reusing(&path, Some(previous), RawTexMode::Input)?
@@ -12576,12 +12577,11 @@ fn recorded_inputs_with_owned_outputs(
                 path.display()
             )
         })?;
-        if recorded_generated.contains(&canonical)
-            && path_is_under_cached_directory(&path, out_dir, out_dir_canonical.as_deref())
-            && !main
-                .as_ref()
-                .is_some_and(|main| path_matches_canonical(&path, main))
-        {
+        // Never publish a fingerprint for a different target than we classified.
+        if resolved.is_none() || canonical.to_string_lossy() != fingerprint.path {
+            bail!("recorded input changed: {}", path.display());
+        }
+        if recorded_generated.contains(canonical) && in_output && !is_main {
             // An arbitrary file created and consumed by this engine pass is
             // neither an immutable source nor a trusted scheduler artifact.
             // Compile it normally, but decline publication until descriptor
@@ -13049,13 +13049,6 @@ fn canonical_or_original(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn path_matches_canonical(path: &Path, canonical_other: &Path) -> bool {
-    let Ok(path) = path.canonicalize() else {
-        return false;
-    };
-    path == canonical_other
-}
-
 fn content_hash(bytes: &[u8]) -> u64 {
     update_content_hash(CONTENT_HASH_OFFSET, bytes)
 }
@@ -13110,20 +13103,6 @@ fn path_is_under(path: &Path, directory: &Path) -> bool {
         return path.starts_with(directory);
     };
     path.starts_with(directory)
-}
-
-fn path_is_under_cached_directory(
-    path: &Path,
-    directory: &Path,
-    canonical_directory: Option<&Path>,
-) -> bool {
-    let Ok(path) = path.canonicalize() else {
-        return path.starts_with(directory);
-    };
-    let Some(canonical_directory) = canonical_directory else {
-        return path.starts_with(directory);
-    };
-    path.starts_with(canonical_directory)
 }
 
 fn same_existing_path(left: &Path, right: &Path) -> bool {
@@ -15925,6 +15904,64 @@ mod tests {
                 .iter()
                 .any(|input| !input_fingerprint_is_fresh(input).unwrap())
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorder_classifies_aliases_by_target_and_keeps_root_and_alias_checks() {
+        use std::os::unix::fs::symlink;
+        let root = unique_temp_dir("tekai-recorder-alias-classification");
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let main = root.join("main.tex");
+        let generated = out.join("generated.tex");
+        let aux = out.join("main.aux");
+        fs::write(&main, "root").unwrap();
+        fs::write(&generated, "generated").unwrap();
+        fs::write(&aux, "aux").unwrap();
+        symlink(&main, out.join("root.tex")).unwrap();
+        symlink(&generated, root.join("via.tex")).unwrap();
+        symlink(&aux, root.join("via.aux")).unwrap();
+        let fls = out.join("main.fls");
+        fs::write(
+            &fls,
+            "INPUT out/root.tex\nINPUT via.tex\nINPUT via.aux\n\
+             OUTPUT out/generated.tex\nOUTPUT out/main.aux\n",
+        )
+        .unwrap();
+        let inputs = recorded_inputs_with_owned_outputs(
+            &fls,
+            &root,
+            &out,
+            &main,
+            &HashMap::new(),
+            RawTexMode::Root,
+            &HashSet::from([main.canonicalize().unwrap()]),
+        )
+        .unwrap();
+        let physical = inputs
+            .iter()
+            .filter(|input| !is_virtual_fingerprint_path(&input.path))
+            .collect::<Vec<_>>();
+        assert_eq!(physical.len(), 2);
+        let root_input = physical
+            .iter()
+            .find(|input| input.hash.starts_with(TEX_ROOT_RAW_HASH_PREFIX))
+            .unwrap();
+        assert!(root_input.metadata.is_some());
+        let generated_input = physical
+            .iter()
+            .find(|input| input.hash.starts_with(TEX_INPUT_RAW_HASH_PREFIX))
+            .unwrap();
+        assert!(generated_input.metadata.is_none());
+        let alias = inputs
+            .iter()
+            .find(|input| input.path.ends_with("/via.tex"))
+            .unwrap();
+        fs::remove_file(root.join("via.tex")).unwrap();
+        symlink(&main, root.join("via.tex")).unwrap();
+        assert!(!input_fingerprint_is_fresh(alias).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 

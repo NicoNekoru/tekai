@@ -366,6 +366,22 @@ class VerdictTests(unittest.TestCase):
             with self.subTest(changed=changed):
                 self.assertEqual(self.status('lint-correctness', **{**evidence, **changed}), 'failed')
 
+    def test_math_build_requires_fresh_text_and_formula_on_every_page(self):
+        before, after = ci.math_document(0), ci.math_document(1)
+        self.assertEqual(len(before), len(after))
+        self.assertEqual(before.count(r'\newpage'), 49)
+        self.assertEqual(before.replace('70000', '70001').replace('n=800', 'n=801'), after)
+        text = ''.join(f'Estimation from sample {n}\nExperiment {70001 if n == 25 else 10000 + n}. '
+                       f'A sensor records n = {801 if n == 25 else 120 + 13*n} readings '
+                       'with each estimate.\f' for n in range(1, 51))
+        self.assertTrue(ci.math_text_matches(text, 1))
+        for stale in (text.replace('70001', '70000'), text.replace('801 readings', '800 readings'),
+                      text.split('\f', 1)[1], text.replace('sample 50', 'sample 49')):
+            self.assertFalse(ci.math_text_matches(stale, 1))
+        for compiled, matches in ((False, True), (True, False), (True, True)):
+            self.assertEqual(self.status('math-build', compiled=compiled, text_matches=matches),
+                             'passed' if compiled and matches else 'failed')
+
     def test_cache_hit_requires_zero_tex_work(self):
         evidence = dict(first={'skipped': False}, second={'skipped': True, 'tex_runs': 0})
         self.assertEqual(self.status('runtime-cache-hit', **evidence), 'passed')
