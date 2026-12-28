@@ -1,6 +1,8 @@
 //! Native lookup tests run without TeX. The reference gate is required in CI,
 //! where BasicTeX supplies kpsewhich, pdflatex, and a real CTAN package.
 
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,14 +12,7 @@ struct Project(PathBuf);
 
 impl Project {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "tekai-texmf-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = common::unique_temp_dir("tekai-texmf");
         for dir in ["paper", "home", "site", "empty-bin"] {
             fs::create_dir_all(path.join(dir)).unwrap();
         }

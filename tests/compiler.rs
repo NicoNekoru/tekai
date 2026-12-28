@@ -2,6 +2,9 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+mod common;
+use common::unique_temp_dir;
+
 // Several suites temporarily change process-wide search paths or caches.
 // Keep every compiler test isolated now that they share a process.
 fn lock() -> MutexGuard<'static, ()> {

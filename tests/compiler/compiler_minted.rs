@@ -1,5 +1,7 @@
+use super::unique_temp_dir;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tekai::compiler::{BibMode, BuildOptions, DraftPrepass, Engine, Runner, build};
 
@@ -29,7 +31,6 @@ fn direct_runner_reruns_after_cold_minted_cache_generation() {
     }
 
     let root = unique_temp_dir("tekai-minted-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, MINTED_DOC).expect("failed to write minted document");
@@ -101,17 +102,4 @@ fn minted_supports_v3_cache_index() -> bool {
     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
     fs::read_to_string(path)
         .is_ok_and(|source| source.contains("placeholder/.is if=minted@placeholder"))
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

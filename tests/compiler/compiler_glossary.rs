@@ -1,5 +1,7 @@
+use super::unique_temp_dir;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use tekai::compiler::{BibMode, BuildOptions, DraftPrepass, Engine, Runner, build};
@@ -38,7 +40,6 @@ fn direct_runner_builds_and_caches_glossary_makeindex_output() {
     }
 
     let root = unique_temp_dir("tekai-glossary-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, GLOSSARY_DOC).expect("failed to write glossary document");
@@ -87,7 +88,6 @@ fn direct_runner_builds_and_caches_xindy_glossaries_via_makeglossaries() {
     }
 
     let root = unique_temp_dir("tekai-xindy-glossary-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, XINDY_GLOSSARY_DOC).expect("failed to write Xindy glossary document");
@@ -144,7 +144,6 @@ fn direct_runner_ignores_stale_xdy_when_current_glossary_uses_makeindex() {
     }
 
     let root = unique_temp_dir("tekai-stale-xdy-glossary-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, XINDY_GLOSSARY_DOC).expect("failed to write Xindy glossary document");
@@ -211,17 +210,4 @@ fn tex_file_available(name: &str) -> bool {
         .output()
         .map(|output| output.status.success() && !output.stdout.is_empty())
         .unwrap_or(false)
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

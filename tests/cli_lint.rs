@@ -1,5 +1,7 @@
+mod common;
+
+use common::unique_temp_dir;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::Value;
@@ -7,7 +9,6 @@ use serde_json::Value;
 #[test]
 fn lint_without_config_uses_tabs_paren_math_and_unwrapped_unlimited_lines() {
     let root = unique_temp_dir("tekai-cli-lint-defaults");
-    fs::create_dir_all(&root).unwrap();
     let source = format!(
         "\\begin{{proof}}\n\tA paragraph with \\(x\\) {}.\n\\end{{proof}}\n\\newcommand{{\\longvalue}}{{{}}}\n",
         "word ".repeat(100),
@@ -45,7 +46,6 @@ fn lint_without_config_uses_tabs_paren_math_and_unwrapped_unlimited_lines() {
 #[test]
 fn lint_report_json_emits_machine_readable_diagnostics() {
     let root = unique_temp_dir("tekai-cli-lint-json");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     fs::write(&source, "Text $x$.\n").expect("failed to write TeX source");
 
@@ -91,7 +91,6 @@ fn lint_report_json_emits_machine_readable_diagnostics() {
 #[test]
 fn strict_lint_accepts_brace_continuations_with_project_tab_config() {
     let root = unique_temp_dir("tekai-cli-lint-brace-indent");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     let config = root.join("tekai.toml");
     fs::write(&source, "\\hypersetup{\n\tcolorlinks=true,\n\tlinkcolor=KomoriPink,\n\tcitecolor=KomoriCite,\n\turlcolor=KomoriHref,\n\tfilecolor=KomoriViolet,\n\tpdfborder={0 0 0}\n}\n").unwrap();
@@ -121,17 +120,4 @@ fn strict_lint_accepts_brace_continuations_with_project_tab_config() {
     assert_eq!(report["diagnostics"], serde_json::json!([]));
 
     let _ = fs::remove_dir_all(root);
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

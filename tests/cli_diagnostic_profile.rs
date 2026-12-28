@@ -1,30 +1,21 @@
 //! Protocol tests use CLI-only paths and never launch a TeX engine.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
 const PREFIX: &str = "TEKAI_PROFILE ";
-static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "tekai-cli-profile-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
+        let root = common::unique_temp_dir("tekai-cli-profile");
         fs::create_dir(root.join("empty-bin")).unwrap();
         fs::write(root.join("tekai.toml"), "").unwrap();
         Self(root)
