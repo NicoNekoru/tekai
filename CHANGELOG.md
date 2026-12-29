@@ -3,6 +3,14 @@
 All notable user-facing changes are recorded here. Versions follow semantic
 versioning.
 
+## Unreleased
+
+- Install LaTeX runtime packages from CTAN or link existing files with
+  `tekai install`. Interactive native builds offer to resolve missing packages
+  and retry. Installed files are shared across projects and work offline.
+- Resolve dotted TeX input names such as `lipsum.ltd` from their `.tex`
+  companion files.
+
 ## 0.6.1 - 2026-10-22
 
 - Default to tab indentation with a width of 4, `\(...\)` inline math, and

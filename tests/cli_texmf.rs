@@ -679,3 +679,125 @@ fn real_tex_installation_agrees_on_shared_paths_and_compiles_ctan_package() {
     );
     assert!(project.0.join("paper/reference.pdf").is_file());
 }
+
+#[cfg(unix)]
+#[test]
+fn linked_styles_are_shared_without_copying_and_follow_local_edits() {
+    let project = Project::new();
+    let path = project.0.join("my styles/linkprobe.sty");
+    project.write("paper/companion.ltd.tex", "\\typeout{LINK-ONE}\n");
+    project.write(
+        &path,
+        "\\ProvidesPackage{linkprobe}\n\\input{companion.ltd}\n",
+    );
+    let args = ["install", "--local", path.to_str().unwrap()];
+    for _ in 0..2 {
+        let result = project.run(&args, &[]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let found = project.locate("linkprobe.sty", &[]);
+    assert_eq!(found["source"], "tekai-packages");
+    assert_eq!(found["path"], path.to_str().unwrap());
+    project.document("linkprobe");
+    project.build(&[]);
+    project.marker("LINK-ONE");
+    assert_eq!(project.build(&[])["skipped"], true);
+    project.write(&path, "\\ProvidesPackage{linkprobe}\n\\typeout{LINK-TWO}\n");
+    assert_eq!(project.build(&[])["skipped"], false);
+    project.marker("LINK-TWO");
+
+    for env in [
+        ("TEKAI_TEXMF_MODE", "bundled".to_string()),
+        ("TEXINPUTS", "private//".to_string()),
+    ] {
+        assert!(
+            !project
+                .run(&["locate", "linkprobe.sty"], &[env])
+                .status
+                .success()
+        );
+    }
+    project.write("paper/linkprobe.sty", "\\typeout{PROJECT-FIRST}\n");
+    assert_eq!(project.locate("linkprobe.sty", &[])["source"], "project");
+    project.build(&[]);
+    project.marker("PROJECT-FIRST");
+}
+
+#[test]
+fn missing_packages_are_noninteractive_for_pipes_and_json() {
+    let project = Project::new();
+    project.document("absentprobe");
+    for args in [
+        &["build", "main.tex"][..],
+        &["build", "main.tex", "--report-json"],
+        &["check", "main.tex", "--allow-warnings", "--report-json"],
+    ] {
+        let output = project.run(args, &[]);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("absentprobe.sty"), "{error}");
+        assert!(!error.contains("[y/N/local]"));
+        assert!(!error.contains("Fetching CTAN"));
+    }
+}
+
+#[test]
+fn install_reuses_available_packages_and_rejects_non_filenames() {
+    let project = Project::new();
+    project.write("paper/here.sty", "% Project package");
+    assert!(
+        project
+            .run(&["install", "here", "article.cls"], &[])
+            .status
+            .success()
+    );
+    for name in ["../foo.sty", "/foo.sty", "dir/file", "a?b.sty"] {
+        let output = project.run(&["install", name], &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("simple .sty"));
+    }
+}
+
+#[test]
+#[ignore = "downloads the live TeX Live index and lipsum runtime from CTAN"]
+fn install_real_ctan_package_then_build_offline() {
+    let project = Project::new();
+    let mut install = project.command(env!("CARGO_BIN_EXE_tekai"), &[]);
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "SSL_CERT_FILE",
+        "CURL_CA_BUNDLE",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            install.env(key, value);
+        }
+    }
+    let output = install.args(["install", "lipsum"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        project.locate("lipsum.sty", &[])["source"],
+        "tekai-packages"
+    );
+    assert_eq!(
+        project.locate("lipsum.ltd.tex", &[])["source"],
+        "tekai-packages"
+    );
+
+    let offline = [("HTTPS_PROXY", "http://127.0.0.1:1".to_owned())];
+    let repeat = project.run(&["install", "lipsum.sty"], &offline);
+    assert!(repeat.status.success());
+    assert!(!String::from_utf8_lossy(&repeat.stderr).contains("Downloading"));
+    project.write("paper/main.tex", "\\documentclass{article}\n\\usepackage[auto-lang=false]{lipsum}\n\\begin{document}\\lipsum[1]\\end{document}\n");
+    project.build(&offline);
+    assert!(project.0.join("paper/build/main.pdf").is_file());
+    assert_eq!(project.build(&offline)["skipped"], true);
+}

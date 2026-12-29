@@ -1081,6 +1081,12 @@ impl IndexCommandProgram {
 }
 
 pub fn build(options: &BuildOptions) -> Result<BuildReport> {
+    // A retry needs a new lookup session and dependency snapshot. Release
+    // output ownership before waiting on a terminal or fetching a package.
+    crate::packages::retry_missing(options, || build_once(options))
+}
+
+fn build_once(options: &BuildOptions) -> Result<BuildReport> {
     let _profile = diagnostic_profile::span(Phase::BuildTotal);
     let output_lock = BuildOutputLock::acquire(&options.out_dir)?;
     let mut owned_options = options.clone();
@@ -2295,10 +2301,11 @@ fn run_tex_direct(
             .ok()
             .map(|bytes| tex_failure_excerpt(&String::from_utf8_lossy(&bytes)))
             .unwrap_or_default();
-        bail!(
+        let message = format!(
             "TeX engine failed with status {status}\n{detail}TeX log: {}",
             log_path.display()
         );
+        return Err(crate::packages::tex_failure(&detail, message));
     }
     Ok(TexInvocationReport::default())
 }
