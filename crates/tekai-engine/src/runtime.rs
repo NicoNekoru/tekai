@@ -137,8 +137,11 @@ fn install_bundle(cache: &Path) -> io::Result<PathBuf> {
     let staging = cache.join(format!(".texmf-{}-{nonce}", std::process::id()));
     fs::create_dir(&staging)?;
     let result = (|| {
-        unpack_bundle(crate::embedded::texmf_bytes(), &staging)?;
-        unpack_bundle(crate::embedded::font_outlines_bytes(), &staging)?;
+        unpack_runtime(
+            crate::embedded::texmf_bytes(),
+            crate::embedded::font_outlines_bytes(),
+            &staging,
+        )?;
         fs::write(staging.join(".complete"), BUNDLE_ID)?;
         match fs::rename(&staging, &destination) {
             Ok(()) => {}
@@ -161,8 +164,28 @@ fn bundle_is_complete(root: &Path) -> bool {
         && root.join("texmf-dist/ls-R").is_file()
 }
 
+fn unpack_runtime(core: &[u8], fonts: &[u8], staging: &Path) -> io::Result<()> {
+    // bundle_tex_runtime.py partitions regular files into two disjoint archives.
+    // Both readers must finish before the caller can publish or remove staging.
+    std::thread::scope(|scope| {
+        let builder = std::thread::Builder::new();
+        let worker = builder.spawn_scoped(scope, || unpack_bundle(fonts, staging));
+        let core_result = unpack_bundle(core, staging);
+        match worker {
+            Ok(worker) => {
+                let fonts_result = worker
+                    .join()
+                    .map_err(|_| io::Error::other("font installation worker panicked"))?;
+                core_result.and(fonts_result)
+            }
+            // A thread limit shouldn't prevent installation.
+            Err(_) => core_result.and_then(|()| unpack_bundle(fonts, staging)),
+        }
+    })
+}
+
 fn unpack_bundle(bytes: &[u8], destination: &Path) -> io::Result<()> {
-    let decoder = flate2::read::GzDecoder::new(bytes);
+    let decoder = flate2::bufread::GzDecoder::new(bytes);
     // Tar reads headers and padding in tiny pieces. Buffer decoded bytes so
     // these reads do not each re-enter the inflater. Keep the outer reader
     // through the final drain, including buffered bytes and gzip validation.
@@ -372,6 +395,23 @@ mod tests {
         );
         assert_eq!(find_in_path(&root, "shared.sty", Path::new("tree")), None);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn both_runtime_archives_must_finish_and_validate() {
+        let core = compressed_files(&[("texmf-dist/fonts/core", b"core")]);
+        let fonts = compressed_files(&[("texmf-dist/fonts/outlines", b"fonts")]);
+        let root = UnpackFixture::new();
+        unpack_runtime(&core, &fonts, &root.0).unwrap();
+        let dir = root.0.join("texmf-dist/fonts");
+        assert_eq!(fs::read(dir.join("core")).unwrap(), b"core");
+        assert_eq!(fs::read(dir.join("outlines")).unwrap(), b"fonts");
+
+        let truncated = &fonts[..fonts.len() - 1];
+        let root = UnpackFixture::new();
+        assert!(unpack_runtime(&core, truncated, &root.0).is_err());
+        let root = UnpackFixture::new();
+        assert!(unpack_runtime(truncated, &core, &root.0).is_err());
     }
 
     #[test]

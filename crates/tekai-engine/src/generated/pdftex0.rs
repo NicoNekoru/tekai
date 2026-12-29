@@ -13821,7 +13821,7 @@ unsafe fn endtokenlist_with_state(
     (*__tekai_state_generated_pdftexextra).curinput = *(*__tekai_state_generated_pdftexextra)
         .inputstack
         .offset((*__tekai_state_generated_pdftexextra).inputptr as isize);
-    if crate::control::interrupted() {
+    if crate::control::interrupted_with_state(__tekai_state_generated_pdftexextra) {
         pauseforinstructions();
     }
 }
@@ -14397,8 +14397,17 @@ unsafe fn getnext_with_state(state: *mut crate::generated::pdftexextra::State) {
             match command {
                 1 => (*state).alignstate += 1,
                 2 => (*state).alignstate -= 1,
-                // Alignment tabs and macro parameters can change the input stack.
-                4 | 5 => break,
+                4 => break,
+                5 => {
+                    // Consume the reference before saving its input frame.
+                    (*state).curinput.locfield = (*node).hh.v.RH;
+                    (*state).curcmd = command;
+                    (*state).curchr = token % 256;
+                    let slot = (*state).curinput.limitfield + (*state).curchr - 1;
+                    let argument = *(*state).paramstack.offset(slot as isize);
+                    zbegintokenlist_with_state(state, argument, 0);
+                    continue;
+                }
                 _ => {}
             }
             (*state).curcmd = command;
@@ -14410,6 +14419,7 @@ unsafe fn getnext_with_state(state: *mut crate::generated::pdftexextra::State) {
     getnext_full(state);
 }
 
+#[inline(never)]
 unsafe fn getnext_full(
     __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
 ) {
@@ -83530,4 +83540,76 @@ pub(crate) unsafe fn check_state_construction(phase: u8) {
     let destination = state();
     assert!(!destination.is_null());
     let _ = (invocation, phase);
+}
+
+#[cfg(test)]
+#[test]
+fn list_scanner_matches_full_scanner() {
+    // Both scanners see the same list node and control sequence table.
+    // Keep the owned storage alive until after the invocation is dropped.
+    let mut nodes = [memoryword { gr: 0.0 }; 4];
+    let mut meanings = vec![memoryword { gr: 0.0 }; 29339];
+    let mut parameters = [3, -268435455];
+    let mut stack = std::mem::MaybeUninit::<instaterecord>::uninit();
+    crate::invocation_state::with_fixture(|| unsafe {
+        let state = crate::generated::pdftexextra::state();
+        (*state).zmem = nodes.as_mut_ptr();
+        (*state).zeqtb = meanings.as_mut_ptr();
+        (*state).paramstack = parameters.as_mut_ptr();
+        (*state).inputstack = stack.as_mut_ptr();
+        (*state).stacksize = 1;
+        (*(*state).zmem.add(3)).hh.v.LH = 11 * 256 + 65;
+        (*(*state).zmem.add(3)).hh.v.RH = -268435455;
+        let node = (*state).zmem.add(1);
+        (*node).hh.v.RH = 2;
+        // A noexpand marker consumes this second control sequence.
+        (*(*state).zmem.add(2)).hh.v.LH = 4095 + 3;
+        (*(*state).zeqtb.add(3)).hh.u.B0 = 114;
+        let meaning = (*state).zeqtb.add(2);
+        (*meaning).hh.v.RH = 12345;
+        (*state).mubytecswrite[2] = -268435455;
+        (*state).mubytecswrite[3] = -268435455;
+        let check = |token, command, writing| {
+            (*node).hh.v.LH = token;
+            (*meaning).hh.u.B0 = command;
+            (*state).writenoexpanding = writing;
+            let scan = |full: bool| {
+                (*state).inputptr = 0;
+                (*state).curinput.limitfield = 0;
+                (*state).curinput.statefield = 0;
+                (*state).curinput.locfield = 1;
+                (*state).curcs = 99;
+                (*state).curcmd = 99;
+                (*state).curchr = 99;
+                (*state).alignstate = 100;
+                if full {
+                    getnext_full(state);
+                } else {
+                    getnext_with_state(state);
+                }
+                (
+                    (*state).inputptr,
+                    (*state).curinput.locfield,
+                    (*state).curcs,
+                    (*state).curcmd,
+                    (*state).curchr,
+                    (*state).alignstate,
+                )
+            };
+            assert_eq!(scan(false), scan(true), "token {token}, command {command}");
+        };
+        for token in 0..4095 {
+            if token / 256 != 5 {
+                check(token, 0, 0);
+            }
+        }
+        // The first argument contains one letter. The second is empty and
+        // must resume the enclosing list at its next control sequence.
+        check(5 * 256 + 1, 0, 0);
+        check(5 * 256 + 2, 0, 0);
+        for command in 0..=119 {
+            check(4095 + 2, command, 0);
+            check(4095 + 2, command, 1);
+        }
+    });
 }

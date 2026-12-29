@@ -295,6 +295,31 @@ Performance changes are accepted only with the relevant correctness gate. In
 particular, final-build optimizations require rendered parity, and watch changes
 must preserve dependency filtering and structural fallbacks.
 
+### Uncached 50-page paper
+
+Compare two release builds on the same Mac with Poppler installed. Use a
+clean checkout so the input directory contains only the bundled paper.
+
+```sh
+python3 -B tools/benchmark_clean_paper.py \
+  --baseline /path/to/baseline/tekai --candidate target/release/tekai \
+  --output target/clean-paper.json
+```
+
+Each of the six pairs per mode alternates binary order. Every invocation
+gets a fresh LeJEPA source copy, output directory, home, and empty auxiliary,
+BibTeX and preamble caches. In `empty` mode the timer includes unpacking TeX
+and preparing the engine format. In `installed` mode each binary retains
+only its own TeX installation and raw format from its first empty run.
+The OS file cache remains in use.
+
+Elapsed time runs from launching the CLI through process completion.
+The report records individual samples, per-binary medians and the median
+paired percentage change. The benchmark checks convergence, bibliography
+processing, 50 pages and identical extracted text outside the timer.
+Timing is advisory. The paired performance gate and rendered pdfTeX
+comparison still run separately.
+
 ### Lookup sessions and retention limits
 
 Mutable filesystem lookup is implemented in `tekai-engine/src/lookup.rs`.
