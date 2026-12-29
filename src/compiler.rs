@@ -15,15 +15,16 @@ use anyhow::{Context, Result, anyhow, bail};
 use glob::{MatchOptions, glob_with};
 use serde::{Deserialize, Serialize};
 
-// Version 44 could publish warm PGF figures without their child dependencies.
-// Reject those local states and shared artifacts before the early cache hit.
-const BUILD_STATE_VERSION: u32 = 45;
+// Old PDFs can contain the previous Type 1 encoding and Unicode mappings.
+// Dotted TeX inputs and package lookup also changed for precompiled roots.
+const BUILD_STATE_VERSION: u32 = 46;
 const BIB_STATE_VERSION: u32 = 12;
 const INDEX_STATE_VERSION: u32 = 11;
 const SPLIT_INDEX_STATE_VERSION: u32 = 1;
 const EXTERNAL_TOOL_STATE_VERSION: u32 = 2;
-const PREAMBLE_FORMAT_STATE_VERSION: u32 = 2;
-const SETTLED_AUX_CACHE_STATE_VERSION: u32 = 5;
+const PREAMBLE_FORMAT_STATE_VERSION: u32 = 3;
+// Earlier shared entries could contain sidecars belonging to other jobs.
+const SETTLED_AUX_CACHE_STATE_VERSION: u32 = 6;
 
 #[cfg(windows)]
 const KPATHSEA_PATH_SEPARATOR: &str = ";";
@@ -268,10 +269,23 @@ struct SettledAuxCacheState {
     files: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SettledAuxCacheFile {
     relative: String,
-    bytes: Vec<u8>,
+    source: PathBuf,
+}
+
+/// Immutable pre-PDF sidecars, kept on disk rather than cloned into memory.
+/// Only this invocation's atomically reserved staging directory is removed.
+struct SettledAuxCacheSnapshot {
+    root: PathBuf,
+    files: Vec<SettledAuxCacheFile>,
+}
+
+impl Drop for SettledAuxCacheSnapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1081,6 +1095,12 @@ impl IndexCommandProgram {
 }
 
 pub fn build(options: &BuildOptions) -> Result<BuildReport> {
+    // A retry needs a new lookup session and dependency snapshot. Release
+    // output ownership before waiting on a terminal or fetching a package.
+    crate::packages::retry_missing(options, || build_once(options))
+}
+
+fn build_once(options: &BuildOptions) -> Result<BuildReport> {
     let _profile = diagnostic_profile::span(Phase::BuildTotal);
     let output_lock = BuildOutputLock::acquire(&options.out_dir)?;
     let mut owned_options = options.clone();
@@ -1373,12 +1393,25 @@ pub fn tex_source_dependency_paths(main: &Path) -> Result<Vec<PathBuf>> {
     let main = main
         .canonicalize()
         .with_context(|| format!("cannot find root TeX file {}", main.display()))?;
-    let state = source_seed_dependency_state(&main)?;
+    let state = source_seed_dependency_state(&main, false)?;
     let mut paths = state
         .visited
         .into_iter()
         .filter(|path| path_extension_is_any(path, &["tex", "ltx", "cls"]))
         .collect::<Vec<_>>();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Current source-discovered dependencies, including resolved external files.
+/// Unlike build_dependency_paths, this never reintroduces old build-state inputs.
+pub(crate) fn current_source_dependency_paths(main: &Path) -> Result<Vec<PathBuf>> {
+    clear_kpathsea_resolution_cache();
+    let main = main
+        .canonicalize()
+        .with_context(|| format!("cannot find root TeX file {}", main.display()))?;
+    let mut paths = source_seed_dependency_state(&main, true)?.paths;
     paths.sort();
     paths.dedup();
     Ok(paths)
@@ -1701,7 +1734,7 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
     let mut stable_full_layout_no_pdf_rerun_passes = 0_usize;
     let mut stable_standard_file_churn_no_pdf_rerun_passes = 0_usize;
     let mut accept_stale_final_pdf_after_draft = restored_aux_cache_accepts_stale_final_pdf;
-    let mut settled_aux_cache_snapshot_for_pdf: Option<Vec<SettledAuxCacheFile>> = None;
+    let mut settled_aux_cache_snapshot_for_pdf: Option<SettledAuxCacheSnapshot> = None;
     let mut settled_aux_cache_accepts_stale_final_pdf = false;
     let aux_session_cache = AuxToolSessionCache::default();
     let includeonly = aux_session_cache.root_includeonly_filter(&main)?;
@@ -1913,7 +1946,7 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
         };
         let sidecar_cache_before_pdf =
             if !draft_graphics && !suppress_pdf_output && accept_stale_final_pdf_after_draft {
-                Some(capture_settled_aux_cache_files(&out_dir)?)
+                snapshot_settled_aux_cache_files(direct)?
             } else {
                 None
             };
@@ -2140,8 +2173,7 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
         if final_pdf_settled || final_pdf_accepted_stale {
             if final_pdf_accepted_stale {
                 settled_aux_cache_snapshot_for_pdf = sidecar_cache_before_pdf;
-                settled_aux_cache_accepts_stale_final_pdf =
-                    settled_aux_cache_snapshot_for_pdf.is_some();
+                settled_aux_cache_accepts_stale_final_pdf = true;
             } else {
                 settled_aux_cache_snapshot_for_pdf = None;
                 settled_aux_cache_accepts_stale_final_pdf = false;
@@ -2186,6 +2218,13 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
         && (!settled_aux_cache_accepts_stale_final_pdf
             || settled_aux_cache_snapshot_for_pdf.is_some())
     {
+        let current_sidecars;
+        let sidecars = if let Some(snapshot) = &settled_aux_cache_snapshot_for_pdf {
+            &snapshot.files
+        } else {
+            current_sidecars = settled_aux_cache_files(direct)?;
+            &current_sidecars
+        };
         save_settled_aux_cache(
             &doc_dir,
             &out_dir,
@@ -2193,7 +2232,7 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
             &mode_key,
             &final_build_state,
             (!options.synctex).then_some(pdf_path.as_path()),
-            settled_aux_cache_snapshot_for_pdf.as_deref(),
+            sidecars,
             settled_aux_cache_accepts_stale_final_pdf,
         )?;
     }
@@ -2295,10 +2334,11 @@ fn run_tex_direct(
             .ok()
             .map(|bytes| tex_failure_excerpt(&String::from_utf8_lossy(&bytes)))
             .unwrap_or_default();
-        bail!(
+        let message = format!(
             "TeX engine failed with status {status}\n{detail}TeX log: {}",
             log_path.display()
         );
+        return Err(crate::packages::tex_failure(&detail, message));
     }
     Ok(TexInvocationReport::default())
 }
@@ -2859,11 +2899,14 @@ fn restore_settled_aux_cache_if_fresh(
             return Ok(None);
         }
         let cached = files_dir.join(&relative);
-        if !cached.is_file() {
-            return Ok(None);
-        }
         let destination = out_dir.join(&relative);
         let restores_pdf = destination == pdf_path;
+        if !(restores_pdf || is_settled_aux_cache_sidecar(&relative))
+            || !regular_artifact_path(&files_dir, &relative, false)
+            || !regular_artifact_path(out_dir, &relative, true)
+        {
+            return Ok(None);
+        }
         let rewrite_output_paths = is_aux_tool_state_cache_file(&relative);
         files.push((cached, destination, rewrite_output_paths, restores_pdf));
     }
@@ -2893,7 +2936,7 @@ fn restore_settled_aux_cache_if_fresh(
                 )
             })?;
         } else {
-            fs::copy(&cached, &destination).with_context(|| {
+            copy_artifact_atomically(&cached, &destination).with_context(|| {
                 format!(
                     "failed to restore cached aux sidecar {} to {}",
                     cached.display(),
@@ -2916,20 +2959,11 @@ fn save_settled_aux_cache(
     mode_key: &str,
     build_state: &BuildState,
     pdf_path: Option<&Path>,
-    sidecars: Option<&[SettledAuxCacheFile]>,
+    sidecars: &[SettledAuxCacheFile],
     accept_stale_final_pdf: bool,
 ) -> Result<()> {
-    let mut cache_files = if let Some(sidecars) = sidecars {
-        sidecars.to_vec()
-    } else {
-        capture_settled_aux_cache_files(out_dir)?
-    };
-    if let Some(pdf_path) = pdf_path
-        && let Some(pdf_artifact) = capture_settled_cache_file(out_dir, pdf_path)?
-    {
-        cache_files.push(pdf_artifact);
-    }
-    if cache_files.is_empty() {
+    let pdf_artifact = pdf_path.and_then(|path| settled_cache_file(out_dir, path));
+    if sidecars.is_empty() && pdf_artifact.is_none() {
         return Ok(());
     }
 
@@ -2965,7 +2999,7 @@ fn save_settled_aux_cache(
     })?;
 
     let mut files = Vec::new();
-    for sidecar in &cache_files {
+    for sidecar in sidecars.iter().chain(pdf_artifact.iter()) {
         let relative = Path::new(&sidecar.relative);
         if !safe_relative_path(relative) {
             continue;
@@ -2979,7 +3013,7 @@ fn save_settled_aux_cache(
                 )
             })?;
         }
-        fs::write(&destination, &sidecar.bytes).with_context(|| {
+        fs::copy(&sidecar.source, &destination).with_context(|| {
             format!(
                 "failed to cache aux sidecar {} to {}",
                 sidecar.relative,
@@ -3011,58 +3045,101 @@ fn save_settled_aux_cache(
     Ok(())
 }
 
-fn capture_settled_aux_cache_files(out_dir: &Path) -> Result<Vec<SettledAuxCacheFile>> {
-    let mut sidecars = Vec::new();
-    for path in settled_aux_cache_file_paths(out_dir)? {
-        if let Some(sidecar) = capture_settled_cache_file(out_dir, &path)? {
-            sidecars.push(sidecar);
+// Check every component below the selected root. A lexical prefix alone
+// admits symlinked directories, and is_file() follows a symlink at the leaf.
+fn regular_artifact_path(root: &Path, relative: &Path, allow_missing: bool) -> bool {
+    if !safe_relative_path(relative) {
+        return false;
+    }
+    let mut path = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if parts.peek().is_none() => return meta.is_file(),
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return allow_missing,
+            _ => return false,
         }
     }
-    sidecars.sort_by(|left, right| left.relative.cmp(&right.relative));
-    sidecars.dedup_by(|left, right| left.relative == right.relative);
-    Ok(sidecars)
+    false
 }
 
-fn capture_settled_cache_file(out_dir: &Path, path: &Path) -> Result<Option<SettledAuxCacheFile>> {
-    let Ok(relative) = path.strip_prefix(out_dir) else {
-        return Ok(None);
-    };
-    if !safe_relative_path(relative) {
-        return Ok(None);
+fn settled_cache_file(out_dir: &Path, path: &Path) -> Option<SettledAuxCacheFile> {
+    let relative = path.strip_prefix(out_dir).ok()?;
+    if !regular_artifact_path(out_dir, relative, false) {
+        return None;
     }
-    let bytes = fs::read(path)
-        .with_context(|| format!("failed to read aux cache file {}", path.display()))?;
-    Ok(Some(SettledAuxCacheFile {
+    Some(SettledAuxCacheFile {
         relative: cache_relative_path(relative),
-        bytes,
-    }))
+        source: path.to_path_buf(),
+    })
 }
 
-fn settled_aux_cache_file_paths(out_dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    collect_settled_aux_cache_file_paths(out_dir, &mut paths)?;
+fn settled_aux_cache_files(direct: DirectContext<'_>) -> Result<Vec<SettledAuxCacheFile>> {
+    // Extensions classify artifacts; they do not establish job ownership.
+    // Never walk the output tree: it may contain other documents or user files.
+    let fls = direct.out_dir.join(format!("{}.fls", direct.job_name));
+    let mut paths = recorded_outputs(&fls, direct.doc_dir)?;
+    let outputs = aux_artifact_paths(direct, Some(&mut paths))?;
+    paths.extend(outputs);
+    for job in splitindex_jobs_from_latest_run(direct.doc_dir, direct.out_dir, direct.job_name)? {
+        paths.push(job.state_path);
+    }
     paths.sort();
     paths.dedup();
-    Ok(paths)
+    Ok(paths
+        .into_iter()
+        .filter(|path| is_settled_aux_cache_sidecar(path))
+        .filter_map(|path| settled_cache_file(direct.out_dir, &path))
+        .collect())
 }
 
-fn collect_settled_aux_cache_file_paths(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for entry in entries {
-        let entry = entry.with_context(|| format!("failed to read {}", dir.display()))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("failed to inspect {}", path.display()))?;
-        if file_type.is_dir() {
-            collect_settled_aux_cache_file_paths(&path, paths)?;
-        } else if file_type.is_file() && is_settled_aux_cache_sidecar(&path) {
-            paths.push(path);
-        }
+fn snapshot_settled_aux_cache_files(
+    direct: DirectContext<'_>,
+) -> Result<Option<SettledAuxCacheSnapshot>> {
+    if !direct
+        .out_dir
+        .join(format!("{}.fls", direct.job_name))
+        .is_file()
+    {
+        // A restored sidecar-only cache has no recorder yet. Do not guess
+        // ownership or publish post-PDF sidecars as a pre-PDF snapshot.
+        return Ok(None);
     }
-    Ok(())
+    let files = settled_aux_cache_files(direct)?;
+    snapshot_settled_cache_files(files).map(Some)
+}
+
+fn snapshot_settled_cache_files(
+    files: Vec<SettledAuxCacheFile>,
+) -> Result<SettledAuxCacheSnapshot> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = cache_root_from_env("TEKAI_AUX_CACHE", default_settled_aux_cache_root);
+    fs::create_dir_all(&parent)?;
+    let root = loop {
+        let path = parent.join(format!(
+            ".snapshot-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("failed to create sidecar snapshot"),
+        }
+    };
+    let mut snapshot = SettledAuxCacheSnapshot { root, files };
+    for (index, file) in snapshot.files.iter_mut().enumerate() {
+        // Flat private names avoid duplicating output-tree structure and keep
+        // the captured manifest independent of mutable source files.
+        let destination = snapshot.root.join(index.to_string());
+        fs::copy(&file.source, &destination)
+            .with_context(|| format!("failed to snapshot sidecar {}", file.source.display()))?;
+        file.source = destination;
+    }
+    Ok(snapshot)
 }
 
 fn is_settled_aux_cache_sidecar(path: &Path) -> bool {
@@ -3567,14 +3644,14 @@ fn source_preflight_scan(
 }
 
 fn source_seed_dependency_paths(main: &Path) -> Result<Vec<PathBuf>> {
-    let state = source_seed_dependency_state(main)?;
+    let state = source_seed_dependency_state(main, false)?;
     let mut paths = state.paths;
     paths.sort();
     paths.dedup();
     Ok(paths)
 }
 
-fn source_seed_dependency_state(main: &Path) -> Result<SourceSeedState> {
+fn source_seed_dependency_state(main: &Path, external_inputs: bool) -> Result<SourceSeedState> {
     let doc_dir = main
         .parent()
         .context("root TeX file has no parent directory")?;
@@ -3584,6 +3661,7 @@ fn source_seed_dependency_state(main: &Path) -> Result<SourceSeedState> {
         doc_dir,
         includeonly: includeonly.as_ref(),
         source_cache: &source_cache,
+        external_inputs,
     };
     let mut state = SourceSeedState::default();
     collect_source_seed_dependency_paths(context, main, &mut state)?;
@@ -3595,6 +3673,7 @@ struct SourceSeedContext<'a> {
     doc_dir: &'a Path,
     includeonly: Option<&'a HashSet<String>>,
     source_cache: &'a TexSourceReadCache,
+    external_inputs: bool,
 }
 
 struct SourceSeedState {
@@ -3715,7 +3794,11 @@ fn collect_source_seed_dependency_paths(
                         path.display()
                     )
                 })?;
-                if source_seed_dependency_is_recursable(context.doc_dir, &path) {
+                if source_seed_dependency_is_recursable(
+                    context.doc_dir,
+                    &path,
+                    context.external_inputs,
+                ) {
                     pending.push(SourceSeedWork::Source(path));
                 } else {
                     state.paths.push(path);
@@ -3762,9 +3845,14 @@ fn collect_source_seed_dependency_paths(
                 dependency,
                 settings,
             } => {
-                if let Some(path) =
-                    resolve_local_tex_source_dependency(context.doc_dir, &dependency)?
-                {
+                let path = resolve_local_tex_source_dependency(context.doc_dir, &dependency)?;
+                let path = path.or_else(|| {
+                    context
+                        .external_inputs
+                        .then(|| resolve_external_source_input(context.doc_dir, &dependency))
+                        .flatten()
+                });
+                if let Some(path) = path {
                     pending.push(SourceSeedWork::RestoreDependency {
                         graphic_paths: state.graphic_paths.len(),
                         svg_paths: state.svg_paths.len(),
@@ -3953,7 +4041,32 @@ fn collect_source_seed_aux_dependency_paths(
     Ok(())
 }
 
-fn source_seed_dependency_is_recursable(doc_dir: &Path, path: &Path) -> bool {
+/// Read-only watch discovery may follow explicit parent/absolute inputs.
+/// Keep the formatter's local-source admission policy unchanged.
+fn resolve_external_source_input(
+    doc_dir: &Path,
+    dependency: &TexSourceDependency,
+) -> Option<PathBuf> {
+    let payload = dependency.payload.trim();
+    if payload.is_empty() || payload.contains(['\\', '#', '{', '}', '$', '%', '~']) {
+        return None;
+    }
+    let candidate = doc_dir.join(payload);
+    let candidate =
+        if candidate.extension().is_none() && (dependency.tex_like_only || !candidate.is_file()) {
+            candidate.with_extension("tex")
+        } else {
+            candidate
+        };
+    (candidate.is_file() && (!dependency.tex_like_only || is_tex_source_extension(&candidate)))
+        .then_some(candidate)
+}
+
+fn source_seed_dependency_is_recursable(
+    doc_dir: &Path,
+    path: &Path,
+    external_inputs: bool,
+) -> bool {
     // The runtime cache may live inside the project. Its packages are build
     // inputs, never project sources to lint or rewrite with check --fix.
     if tekai_engine::runtime::texmf_root().is_ok_and(|root| path.starts_with(root)) {
@@ -3962,7 +4075,8 @@ fn source_seed_dependency_is_recursable(doc_dir: &Path, path: &Path) -> bool {
     path_extension_is_any(
         path,
         &["tex", "ltx", "sty", "cls", "def", "cfg", "clo", "dtx"],
-    ) && (path_is_under(path, doc_dir)
+    ) && ((external_inputs && path_extension_is_any(path, &["tex", "ltx"]))
+        || path_is_under(path, doc_dir)
         || texinputs_source_seed_roots(doc_dir)
             .iter()
             .any(|root| path_is_under(path, root)))
@@ -12051,17 +12165,10 @@ fn write_build_state(
 ) -> Result<Option<BuildState>> {
     let fls_path = direct.out_dir.join(format!("{}.fls", direct.job_name));
     let previous = previous_build_input_map(previous_build_state);
-    let owned_outputs = aux_output_paths(
-        direct.doc_dir,
-        direct.out_dir,
-        direct.job_name,
-        direct.main,
-        direct.options,
-        direct.aux_session_cache,
-    )?
-    .into_iter()
-    .map(|path| canonical_or_original(&path))
-    .collect::<HashSet<_>>();
+    let owned_outputs = aux_artifact_paths(direct, None)?
+        .into_iter()
+        .map(|path| canonical_or_original(&path))
+        .collect::<HashSet<_>>();
     let mut inputs = recorded_inputs_with_owned_outputs(
         &fls_path,
         direct.doc_dir,
@@ -12229,6 +12336,23 @@ fn write_build_state_from_fingerprints(
 }
 
 fn write_state_atomically(path: &Path, source: &[u8]) -> Result<()> {
+    publish_atomically(path, |file| file.write_all(source))
+}
+
+fn copy_artifact_atomically(source: &Path, path: &Path) -> Result<()> {
+    // An existing regular file may be a hard link to an unrelated document.
+    // Never truncate it in place, even when restoring a large cached PDF.
+    publish_atomically(path, |file| {
+        let mut input = fs::File::open(source)?;
+        std::io::copy(&mut input, file)?;
+        Ok(())
+    })
+}
+
+fn publish_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().context("state path has no parent")?;
@@ -12243,7 +12367,7 @@ fn write_state_atomically(path: &Path, source: &[u8]) -> Result<()> {
         .create_new(true)
         .open(&temporary)?;
     let result = (|| {
-        file.write_all(source)?;
+        write(&mut file)?;
         drop(file);
         fs::rename(&temporary, path)
     })();
@@ -12531,16 +12655,15 @@ fn recorded_inputs_with_owned_outputs(
     let mut aliases = HashSet::new();
     let main = main.canonicalize().ok();
     let out_dir_canonical = out_dir.canonicalize().ok();
-    let recorded_generation_outputs = recorded_outputs(fls_path, doc_dir)?;
-    let recorded_generated = recorded_generation_outputs
-        .iter()
-        .map(|path| canonical_or_original(path))
-        .collect::<HashSet<_>>();
-    let recorded_owned = recorded_generation_outputs
-        .into_iter()
-        .filter(|path| is_settled_aux_cache_sidecar(path) || path_extension_is_any(path, &["fmt"]))
-        .map(|path| canonical_or_original(&path))
-        .collect::<HashSet<_>>();
+    let mut recorded_generated = HashSet::new();
+    let mut recorded_owned = HashSet::new();
+    for path in recorded_outputs(fls_path, doc_dir)? {
+        let canonical = canonical_or_original(&path);
+        if is_settled_aux_cache_sidecar(&path) || path_extension_is_any(&path, &["fmt"]) {
+            recorded_owned.insert(canonical.clone());
+        }
+        recorded_generated.insert(canonical);
+    }
     visit_recorded_lines(fls_path, |line| {
         let Some(raw_path) = line.strip_prefix("INPUT ") else {
             return Ok(());
@@ -12549,21 +12672,22 @@ fn recorded_inputs_with_owned_outputs(
         if !seen_paths.insert(path.clone()) {
             return Ok(());
         }
-        let canonical = canonical_or_original(&path);
-        if !main
-            .as_ref()
-            .is_some_and(|main| path_matches_canonical(&path, main))
-            && (owned_outputs.contains(&canonical)
-                || (path_is_under_cached_directory(&path, out_dir, out_dir_canonical.as_deref())
-                    && recorded_owned.contains(&canonical)))
-        {
+        // Classify this row against one resolution. Keep the lexical path for
+        // alias dependencies and resolve it independently when fingerprinting.
+        let resolved = path.canonicalize().ok();
+        let is_main = resolved.is_some() && resolved == main;
+        let in_output = match (&resolved, &out_dir_canonical) {
+            (Some(input), Some(output)) => input.starts_with(output),
+            _ => path.starts_with(out_dir),
+        };
+        let canonical = resolved.as_deref().unwrap_or(&path);
+        let sidecar = in_output && recorded_owned.contains(canonical);
+        let owned = sidecar || owned_outputs.contains(canonical);
+        if !is_main && owned {
             return Ok(());
         }
         append_input_alias_dependencies(&mut inputs, &path, &mut aliases)?;
-        let fingerprint = if main
-            .as_ref()
-            .is_some_and(|main| path_matches_canonical(&path, main))
-        {
+        let fingerprint = if is_main {
             fingerprint_raw_tex_path_reusing(&path, Some(previous), root_mode)?
         } else if is_tex_like_source_input(&path) {
             fingerprint_raw_tex_path_reusing(&path, Some(previous), RawTexMode::Input)?
@@ -12576,12 +12700,11 @@ fn recorded_inputs_with_owned_outputs(
                 path.display()
             )
         })?;
-        if recorded_generated.contains(&canonical)
-            && path_is_under_cached_directory(&path, out_dir, out_dir_canonical.as_deref())
-            && !main
-                .as_ref()
-                .is_some_and(|main| path_matches_canonical(&path, main))
-        {
+        // Never publish a fingerprint for a different target than we classified.
+        if resolved.is_none() || canonical.to_string_lossy() != fingerprint.path {
+            bail!("recorded input changed: {}", path.display());
+        }
+        if recorded_generated.contains(canonical) && in_output && !is_main {
             // An arbitrary file created and consumed by this engine pass is
             // neither an immutable source nor a trusted scheduler artifact.
             // Compile it normally, but decline publication until descriptor
@@ -12682,59 +12805,82 @@ fn aux_output_snapshot(
     options: &BuildOptions,
     aux_session_cache: &AuxToolSessionCache,
 ) -> Result<Vec<GeneratedOutputFingerprint>> {
-    output_file_snapshot(aux_output_paths(
+    output_file_snapshot(aux_artifact_paths(
+        DirectContext {
+            doc_dir,
+            out_dir,
+            job_name,
+            main,
+            options,
+            aux_session_cache,
+        },
+        None,
+    )?)
+}
+
+fn aux_artifact_paths(
+    direct: DirectContext<'_>,
+    mut states: Option<&mut Vec<PathBuf>>,
+) -> Result<Vec<PathBuf>> {
+    let DirectContext {
         doc_dir,
         out_dir,
         job_name,
         main,
         options,
         aux_session_cache,
-    )?)
-}
-
-fn aux_output_paths(
-    doc_dir: &Path,
-    out_dir: &Path,
-    job_name: &str,
-    main: &Path,
-    options: &BuildOptions,
-    aux_session_cache: &AuxToolSessionCache,
-) -> Result<Vec<PathBuf>> {
+    } = direct;
     let mut paths = Vec::new();
+    let mut record_state = |path| {
+        if let Some(states) = &mut states {
+            states.push(path);
+        }
+    };
     let source_external_jobs =
         source_external_tool_jobs(doc_dir, out_dir, main, options, aux_session_cache)?;
     for job in source_external_jobs.eps {
+        record_state(job.state_path);
         paths.push(job.output_path);
     }
     for job in source_external_jobs.svg {
         paths.extend(job.output_paths());
+        record_state(job.state_path);
     }
     for aux_path in bibliography_aux_files(doc_dir, out_dir, job_name)? {
-        paths.push(bibtex_job(out_dir, &aux_path, None).bbl_path);
+        let job = bibtex_job(out_dir, &aux_path, None);
+        paths.push(job.bbl_path);
+        record_state(job.state_path);
     }
     if biber_control_file_from_latest_run(doc_dir, out_dir, job_name)?.is_some() {
         let biber_bbl = out_dir.join(format!("{job_name}.bbl"));
         paths.push(biber_bbl);
+        record_state(out_dir.join(format!(".tekai-{job_name}.biberstate.toml")));
     }
     for job in makeindex_jobs_from_latest_run(doc_dir, out_dir, job_name)? {
+        record_state(job.state_path);
         paths.push(job.output_path);
     }
     for job in asymptote_jobs_from_latest_run(doc_dir, out_dir, job_name)? {
+        record_state(job.state_path);
         paths.push(job.output_path);
     }
     for job in pythontex_jobs_from_latest_run(doc_dir, out_dir, job_name)? {
+        record_state(job.state_path);
         paths.extend(job.output_paths);
     }
     for job in metapost_jobs_from_latest_run(doc_dir, out_dir, job_name)? {
+        record_state(job.state_path);
         paths.extend(job.output_paths);
     }
     for job in gnuplottex_jobs_from_latest_run(doc_dir, out_dir, job_name)? {
+        record_state(job.state_path);
         paths.push(job.output_path);
     }
     if let Some(job) = pgf_external_job_from_latest_run(out_dir, job_name)? {
         paths.extend(job.output_paths);
     }
     if let Some(job) = bib2gls_job_from_latest_run(doc_dir, out_dir, job_name)? {
+        record_state(job.state_path);
         paths.extend(job.output_paths);
     }
     Ok(paths)
@@ -13049,13 +13195,6 @@ fn canonical_or_original(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn path_matches_canonical(path: &Path, canonical_other: &Path) -> bool {
-    let Ok(path) = path.canonicalize() else {
-        return false;
-    };
-    path == canonical_other
-}
-
 fn content_hash(bytes: &[u8]) -> u64 {
     update_content_hash(CONTENT_HASH_OFFSET, bytes)
 }
@@ -13110,20 +13249,6 @@ fn path_is_under(path: &Path, directory: &Path) -> bool {
         return path.starts_with(directory);
     };
     path.starts_with(directory)
-}
-
-fn path_is_under_cached_directory(
-    path: &Path,
-    directory: &Path,
-    canonical_directory: Option<&Path>,
-) -> bool {
-    let Ok(path) = path.canonicalize() else {
-        return path.starts_with(directory);
-    };
-    let Some(canonical_directory) = canonical_directory else {
-        return path.starts_with(directory);
-    };
-    path.starts_with(canonical_directory)
 }
 
 fn same_existing_path(left: &Path, right: &Path) -> bool {
@@ -13751,8 +13876,15 @@ fn engine_program_path(engine: Engine) -> PathBuf {
     }
 
     if let Ok(current_exe) = std::env::current_exe()
-        && let Some(bin_dir) = current_exe.parent()
+        && let Some(path) = nearby_engine_program(&current_exe)
     {
+        return path;
+    }
+    PathBuf::from(engine_program(engine))
+}
+
+fn nearby_engine_program(current_exe: &Path) -> Option<PathBuf> {
+    if let Some(bin_dir) = current_exe.parent() {
         let binary_name = if cfg!(windows) {
             "tekai-engine.exe"
         } else {
@@ -13765,14 +13897,30 @@ fn engine_program_path(engine: Engine) -> PathBuf {
                 dir.join("debug").join(binary_name),
                 dir.join("release").join(binary_name),
             ] {
-                if candidate.exists() {
-                    return candidate;
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
                 }
             }
         }
     }
 
-    PathBuf::from(engine_program(engine))
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 fn uses_pdftex_graphics_pipeline(engine: Engine) -> bool {
@@ -15930,6 +16078,64 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn recorder_classifies_aliases_by_target_and_keeps_root_and_alias_checks() {
+        use std::os::unix::fs::symlink;
+        let root = unique_temp_dir("tekai-recorder-alias-classification");
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let main = root.join("main.tex");
+        let generated = out.join("generated.tex");
+        let aux = out.join("main.aux");
+        fs::write(&main, "root").unwrap();
+        fs::write(&generated, "generated").unwrap();
+        fs::write(&aux, "aux").unwrap();
+        symlink(&main, out.join("root.tex")).unwrap();
+        symlink(&generated, root.join("via.tex")).unwrap();
+        symlink(&aux, root.join("via.aux")).unwrap();
+        let fls = out.join("main.fls");
+        fs::write(
+            &fls,
+            "INPUT out/root.tex\nINPUT via.tex\nINPUT via.aux\n\
+             OUTPUT out/generated.tex\nOUTPUT out/main.aux\n",
+        )
+        .unwrap();
+        let inputs = recorded_inputs_with_owned_outputs(
+            &fls,
+            &root,
+            &out,
+            &main,
+            &HashMap::new(),
+            RawTexMode::Root,
+            &HashSet::from([main.canonicalize().unwrap()]),
+        )
+        .unwrap();
+        let physical = inputs
+            .iter()
+            .filter(|input| !is_virtual_fingerprint_path(&input.path))
+            .collect::<Vec<_>>();
+        assert_eq!(physical.len(), 2);
+        let root_input = physical
+            .iter()
+            .find(|input| input.hash.starts_with(TEX_ROOT_RAW_HASH_PREFIX))
+            .unwrap();
+        assert!(root_input.metadata.is_some());
+        let generated_input = physical
+            .iter()
+            .find(|input| input.hash.starts_with(TEX_INPUT_RAW_HASH_PREFIX))
+            .unwrap();
+        assert!(generated_input.metadata.is_none());
+        let alias = inputs
+            .iter()
+            .find(|input| input.path.ends_with("/via.tex"))
+            .unwrap();
+        fs::remove_file(root.join("via.tex")).unwrap();
+        symlink(&main, root.join("via.tex")).unwrap();
+        assert!(!input_fingerprint_is_fresh(alias).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn recorded_alias_dependencies_observe_external_symlink_retargeting() {
         use std::os::unix::fs::symlink;
         let root = unique_temp_dir("tekai-recorded-alias");
@@ -17888,7 +18094,7 @@ mod tests {
                 |path, _| { actual.push(path.to_path_buf()); Ok(()) }, |_| Ok(())).unwrap();
             proptest::prop_assert_eq!(&actual, &expected_paths);
 
-            let context = SourceSeedContext { doc_dir: &root, includeonly: includeonly.as_ref(), source_cache: &cache };
+            let context = SourceSeedContext { doc_dir: &root, includeonly: includeonly.as_ref(), source_cache: &cache, external_inputs: false };
             let mut state = SourceSeedState::default();
             state.graphic_paths.push(PathBuf::from("initial-graphics/"));
             state.svg_paths.push(PathBuf::from("initial-svg/"));
@@ -17961,7 +18167,7 @@ mod tests {
         }
         fs::write(root.join("rootfig/icon.pdf"), "%PDF\n").unwrap();
         fs::write(root.join("rootfig/icon.svg"), "<svg/>").unwrap();
-        let state = source_seed_dependency_state(&main).unwrap();
+        let state = source_seed_dependency_state(&main, false).unwrap();
         assert!(state.paths.contains(&root.join("a/icon.eps")));
         assert!(state.paths.contains(&root.join("a/imported.svg")));
         assert!(!state.paths.contains(&root.join("b/icon.eps")));
@@ -18025,7 +18231,7 @@ mod tests {
             .stack_size(512 * 1024)
             .spawn(move || {
                 let main = root.join("part0.tex");
-                let state = source_seed_dependency_state(&main).unwrap();
+                let state = source_seed_dependency_state(&main, false).unwrap();
                 assert_eq!(state.visited.len(), DEPTH);
                 assert_eq!(state.aux_visited.len(), DEPTH);
                 assert_eq!(state.paths.len(), DEPTH * 2 + 1);
@@ -18351,6 +18557,142 @@ mod tests {
     }
 
     #[test]
+    fn settled_sidecar_snapshots_are_immutable_and_clean_up_on_failure() {
+        let _env_lock = TEXINPUTS_TEST_LOCK.lock().unwrap();
+        let root = unique_temp_dir("tekai-sidecar-snapshots");
+        fs::create_dir_all(&root).unwrap();
+        let cache = root.join("cache");
+        let _cache = EnvVarGuard::set("TEKAI_AUX_CACHE", cache.display().to_string());
+        let source = root.join("large.aux");
+        let mut file = fs::File::create(&source).unwrap();
+        file.write_all(b"original").unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        drop(file);
+        let snapshot =
+            snapshot_settled_cache_files(vec![settled_cache_file(&root, &source).unwrap()])
+                .unwrap();
+        let staging = snapshot.root.clone();
+        fs::write(&source, b"changed").unwrap();
+        let mut saved = fs::File::open(&snapshot.files[0].source).unwrap();
+        assert_eq!(saved.metadata().unwrap().len(), 16 * 1024 * 1024);
+        let mut head = [0; 8];
+        saved.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"original");
+        drop(saved);
+        drop(snapshot);
+        assert!(!staging.exists());
+
+        let missing = root.join("missing.aux");
+        fs::write(&missing, b"temporary").unwrap();
+        let vanished = settled_cache_file(&root, &missing).unwrap();
+        fs::remove_file(&missing).unwrap();
+        let existing = settled_cache_file(&root, &source).unwrap();
+        assert!(snapshot_settled_cache_files(vec![existing, vanished]).is_err());
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settled_artifacts_do_not_follow_links_or_truncate_other_documents() {
+        use std::os::unix::fs::symlink;
+        let root = unique_temp_dir("tekai-artifact-links");
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let other = root.join("other.aux");
+        fs::write(&other, b"untouched").unwrap();
+        symlink(&other, out.join("alias.aux")).unwrap();
+        symlink(&root, out.join("nested")).unwrap();
+        for name in ["alias.aux", "nested/other.aux", "nested/new.aux"] {
+            assert!(settled_cache_file(&out, &out.join(name)).is_none());
+            assert!(!regular_artifact_path(&out, Path::new(name), true));
+        }
+        let cached = root.join("cached.aux");
+        let dest = out.join("main.aux");
+        fs::write(&cached, b"restored").unwrap();
+        fs::hard_link(&other, &dest).unwrap();
+        copy_artifact_atomically(&cached, &dest).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"untouched");
+        assert_eq!(fs::read(&dest).unwrap(), b"restored");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn settled_sidecar_manifest_excludes_unrecorded_and_input_only_files() {
+        let root = unique_temp_dir("tekai-sidecar-manifest");
+        let out = root.join("out");
+        fs::create_dir_all(out.join("nested")).unwrap();
+        let main = root.join("main.tex");
+        fs::write(
+            &main,
+            "\\documentclass{article}\\begin{document}X\\end{document}",
+        )
+        .unwrap();
+        for name in ["main.aux", "nested/owned.aux", "foreign.aux", "input.aux"] {
+            fs::write(out.join(name), "\\relax\n").unwrap();
+        }
+        fs::write(
+            out.join("main.fls"),
+            format!(
+                "OUTPUT {}\nOUTPUT {}\nOUTPUT {}\nINPUT {}\n",
+                out.join("main.aux").display(),
+                out.join("nested/owned.aux").display(),
+                out.join("main.aux").display(),
+                out.join("input.aux").display(),
+            ),
+        )
+        .unwrap();
+        let options = test_build_options(&main, &out, DraftPrepass::Never);
+        let session = AuxToolSessionCache::default();
+        let files = settled_aux_cache_files(DirectContext {
+            doc_dir: &root,
+            out_dir: &out,
+            job_name: "main",
+            main: &main,
+            options: &options,
+            aux_session_cache: &session,
+        })
+        .unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.relative.as_str())
+                .collect::<Vec<_>>(),
+            ["main.aux", "nested/owned.aux"]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn engine_discovery_ignores_directories_and_nonexecutables() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = unique_temp_dir("tekai-engine-discovery");
+        let bin_dir = root.join("target/debug/build/tekai/hash/out");
+        fs::create_dir_all(&bin_dir).unwrap();
+        // Cargo's package directory shadows the actual standalone binary.
+        fs::create_dir_all(root.join("target/debug/build/tekai-engine")).unwrap();
+        fs::write(bin_dir.join("tekai-engine"), b"not executable").unwrap();
+        fs::set_permissions(
+            bin_dir.join("tekai-engine"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let binary = root.join("target/debug/tekai-engine");
+        fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let current = bin_dir.join("compiler-test");
+        assert_eq!(nearby_engine_program(&current), Some(binary.clone()));
+        fs::remove_file(bin_dir.join("tekai-engine")).unwrap();
+        symlink(&binary, bin_dir.join("tekai-engine")).unwrap();
+        assert_eq!(
+            nearby_engine_program(&current),
+            Some(bin_dir.join("tekai-engine"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn settled_aux_cache_restores_fresh_small_sidecars() {
         let _env_lock = TEXINPUTS_TEST_LOCK
             .lock()
@@ -18407,7 +18749,13 @@ mod tests {
             &mode_key,
             &state,
             Some(&out_dir.join("main.pdf")),
-            None,
+            &[
+                "main.aux",
+                "main.bbl",
+                "sections/intro.aux",
+                ".tekai-main.bibstate.toml",
+            ]
+            .map(|path| settled_cache_file(&out_dir, &out_dir.join(path)).unwrap()),
             false,
         )
         .expect("failed to save settled aux cache");
@@ -18495,10 +18843,17 @@ mod tests {
             pdf_path: out_dir.join("main.pdf").display().to_string(),
             inputs: vec![fingerprint_path_reusing(&main, None).unwrap().unwrap()],
         };
-        let old_files = [SettledAuxCacheFile {
-            relative: "main.pdf".to_string(),
-            bytes: b"%PDF-old".to_vec(),
-        }];
+        let mut source_index = 0;
+        let mut artifact = |relative: &str, bytes: &[u8]| {
+            let source = root.join(format!("source-{source_index}"));
+            source_index += 1;
+            fs::write(&source, bytes).unwrap();
+            SettledAuxCacheFile {
+                relative: relative.to_string(),
+                source,
+            }
+        };
+        let old_files = [artifact("main.pdf", b"%PDF-old")];
         save_settled_aux_cache(
             &root,
             &out_dir,
@@ -18506,7 +18861,7 @@ mod tests {
             &state.mode_key,
             &state,
             None,
-            Some(&old_files),
+            &old_files,
             false,
         )
         .unwrap();
@@ -18523,18 +18878,9 @@ mod tests {
         );
         assert_eq!(fs::read(restore_dir.join("main.pdf")).unwrap(), b"%PDF-old");
         let partial_files = [
-            SettledAuxCacheFile {
-                relative: "main.pdf".to_string(),
-                bytes: b"%PDF-new".to_vec(),
-            },
-            SettledAuxCacheFile {
-                relative: "blocked".to_string(),
-                bytes: b"regular file".to_vec(),
-            },
-            SettledAuxCacheFile {
-                relative: "blocked/unwritable.aux".to_string(),
-                bytes: b"incomplete".to_vec(),
-            },
+            artifact("main.pdf", b"%PDF-new"),
+            artifact("blocked", b"regular file"),
+            artifact("blocked/unwritable.aux", b"incomplete"),
         ];
         assert!(
             save_settled_aux_cache(
@@ -18544,7 +18890,7 @@ mod tests {
                 &state.mode_key,
                 &state,
                 None,
-                Some(&partial_files),
+                &partial_files,
                 false
             )
             .is_err()
@@ -18575,7 +18921,7 @@ mod tests {
             &state.mode_key,
             &state,
             None,
-            Some(&old_files),
+            &old_files,
             false,
         )
         .unwrap();

@@ -3,7 +3,22 @@
 //! This does not discover distribution trees or read system texmf.cnf files.
 //! The embedded format continues to use its matching distribution data.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub const PACKAGE_SOURCE: &str = "tekai-packages";
+
+/// The CLI publishes a whole runtime tree per package. Keep this separate
+/// from both the immutable bundle and trees shared with other TeX engines.
+pub fn package_root() -> Option<PathBuf> {
+    let home = PathBuf::from(crate::environment::var("HOME").ok()?);
+    home.is_absolute().then(|| {
+        home.join(if cfg!(target_os = "macos") {
+            "Library/Application Support/tekai/packages"
+        } else {
+            ".local/share/tekai/packages"
+        })
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct SearchPath {
@@ -190,6 +205,13 @@ pub fn shared_roots() -> Vec<SearchPath> {
             }
         }
     }
+    if let Some(path) = package_root() {
+        roots.push(SearchPath {
+            path: path.display().to_string(),
+            source: PACKAGE_SOURCE,
+            bundled: false,
+        });
+    }
     roots
 }
 
@@ -199,7 +221,10 @@ pub fn paths(variables: &[&'static str], subdirs: &[&str]) -> Vec<SearchPath> {
         source: "project",
         bundled: false,
     }];
-    for root in shared_roots() {
+    let mut roots = shared_roots();
+    // Never replace pinned kernel files with downloaded companions.
+    let packages = roots.pop_if(|root| root.source == PACKAGE_SOURCE);
+    for root in roots {
         for dir in subdirs {
             defaults.push(SearchPath {
                 path: format!("{}/{dir}//", root.path.trim_end_matches('/')),
@@ -213,6 +238,16 @@ pub fn paths(variables: &[&'static str], subdirs: &[&str]) -> Vec<SearchPath> {
         source: "bundled",
         bundled: true,
     });
+    // Each package is a separate TDS tree under one shared directory index.
+    if let Some(root) = packages {
+        for dir in subdirs {
+            defaults.push(SearchPath {
+                path: format!("{}//{dir}//", root.path),
+                source: root.source,
+                bundled: false,
+            });
+        }
+    }
 
     configured_paths(defaults, variables, &variable)
 }

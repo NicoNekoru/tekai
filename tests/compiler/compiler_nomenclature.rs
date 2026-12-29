@@ -1,3 +1,5 @@
+use super::unique_temp_dir;
+
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,7 +50,6 @@ fn direct_runner_builds_and_caches_nomenclature_makeindex_output() {
     }
 
     let root = unique_temp_dir("tekai-nomenclature-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, NOMENCLATURE_DOC).expect("failed to write nomenclature document");
@@ -99,7 +100,6 @@ fn direct_runner_builds_multiple_makeindex_family_outputs() {
     }
 
     let root = unique_temp_dir("tekai-multi-index-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, INDEX_AND_NOMENCLATURE_DOC)
@@ -138,7 +138,6 @@ fn direct_runner_tracks_external_nomenclature_style_from_indexstyle() {
 
     let root = unique_temp_dir("tekai-nomenclature-indexstyle-test");
     let style_root = unique_temp_dir("tekai-nomenclature-indexstyle-external");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     fs::create_dir_all(&style_root).expect("failed to create external style directory");
     let main = root.join("main.tex");
     let style_path = style_root.join("nomencl.ist");
@@ -238,19 +237,6 @@ fn tex_file_path(name: &str) -> Option<PathBuf> {
     }
     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!path.is_empty()).then(|| PathBuf::from(path))
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }
 
 fn indexstyle_test_guard() -> std::sync::MutexGuard<'static, ()> {

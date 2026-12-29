@@ -12,8 +12,7 @@ pub use crate::openclose::recorder_record_input;
 pub use crate::utils::{fb_offset, fb_putchar, make_subset_tag, maketexstring};
 
 pub use crate::generated::backend::avl::{
-    avl_create, avl_destroy, avl_find, avl_node, avl_probe, avl_t_first, avl_t_init, avl_t_next,
-    avl_table, avl_traverser,
+    avl_find, avl_node, avl_probe, avl_t_first, avl_t_init, avl_t_next, avl_table, avl_traverser,
 };
 
 use crate::byte_string::isdigit;
@@ -21,15 +20,15 @@ use crate::byte_string::{
     memcpy, strcat, strchr, strcmp, strcpy, strlen, strncmp, strncpy, strstr,
 };
 
-use crate::backend_grammar::{
-    charstring_count, encoding_assignment, encoding_copy, encoding_interval, predefined_encoding,
-};
-use crate::backend_parse::{checked_span, FieldError};
+use crate::backend_grammar::{charstring_count, predefined_encoding};
+use crate::backend_parse::FieldError;
 use crate::float_parse::{type1_number, FloatError};
 use crate::openclose::open_input;
 use crate::stdio::{feof, ungetc};
 use crate::support::{xfclose, xfopen};
+use crate::type1_encoding::{LegacyEncoding, Type1Encoding};
 use crate::web2c::zround;
+use std::ffi::{c_char, CStr};
 
 use crate::allocation::free;
 use crate::openclose::{xmalloc, xrealloc, xstrdup};
@@ -859,21 +858,20 @@ unsafe fn t1_getline() {
                         .t1_line_ptr
                         .offset(1);
                 *fresh8 = c as t1_line_entry;
-            }
-            if (*__tekai_state_generated_backend_writet1).t1_in_eexec == 0 as ::core::ffi::c_int
-                && eexec_scan >= 0 as ::core::ffi::c_int
-                && eexec_scan
-                    < (*__tekai_state_generated_backend_writet1).local_t1_getline_996_eexec_len
-            {
-                if *(*__tekai_state_generated_backend_writet1)
-                    .t1_line_array
-                    .offset(eexec_scan as isize) as ::core::ffi::c_int
-                    == (*__tekai_state_generated_backend_writet1).local_t1_getline_993_eexec_str
-                        [eexec_scan as usize] as ::core::ffi::c_int
+                // Only emitted bytes participate in this prefix. Leading or
+                // repeated spaces did not initialize the next buffer position.
+                if (*__tekai_state_generated_backend_writet1).t1_in_eexec == 0
+                    && eexec_scan >= 0
+                    && eexec_scan
+                        < (*__tekai_state_generated_backend_writet1).local_t1_getline_996_eexec_len
                 {
-                    eexec_scan += 1;
-                } else {
-                    eexec_scan = -(1 as ::core::ffi::c_int);
+                    let expected = (*__tekai_state_generated_backend_writet1)
+                        .local_t1_getline_993_eexec_str[eexec_scan as usize];
+                    if c == i32::from(expected) {
+                        eexec_scan += 1;
+                    } else {
+                        eexec_scan = -1;
+                    }
                 }
             }
             if c == 10 as ::core::ffi::c_int
@@ -1251,39 +1249,13 @@ unsafe fn t1_putline() {
         }
     };
 }
-unsafe fn t1_puts(mut s: *const ::core::ffi::c_char) {
-    let __tekai_state_generated_backend_writet1: *mut crate::generated::backend::writet1::State =
-        unsafe { crate::generated::backend::writet1::state() };
-
-    if s != (*__tekai_state_generated_backend_writet1).t1_line_array as *const ::core::ffi::c_char {
-        strcpy(
-            (*__tekai_state_generated_backend_writet1).t1_line_array as *mut ::core::ffi::c_char,
-            s,
-        );
+// Generated encoding lines can be longer than any physical input line.
+// Emit plaintext directly instead of formatting into the reader's buffer.
+unsafe fn t1_put_plain(bytes: &[u8]) {
+    debug_assert_eq!((*state()).t1_eexec_encrypt, 0);
+    for &byte in bytes {
+        fb_putchar(byte);
     }
-    (*__tekai_state_generated_backend_writet1).t1_line_ptr = strchr(
-        (*__tekai_state_generated_backend_writet1).t1_line_array,
-        0 as ::core::ffi::c_int,
-    ) as *mut t1_line_entry;
-    t1_putline();
-}
-unsafe fn t1_printf(
-    mut fmt: *const ::core::ffi::c_char,
-    mut code: ::core::ffi::c_int,
-    mut glyph: *mut ::core::ffi::c_char,
-) {
-    let __tekai_state_generated_backend_writet1: *mut crate::generated::backend::writet1::State =
-        unsafe { crate::generated::backend::writet1::state() };
-
-    crate::utils::sprintf_args(
-        (*__tekai_state_generated_backend_writet1).t1_line_array as *mut ::core::ffi::c_char,
-        fmt,
-        &[
-            crate::utils::PrintfArg::from(code),
-            crate::utils::PrintfArg::from(glyph),
-        ],
-    );
-    t1_puts((*__tekai_state_generated_backend_writet1).t1_line_array);
 }
 unsafe fn t1_init_params(mut open_name_prefix: *const ::core::ffi::c_char) {
     let __tekai_state_generated_backend_writet1: *mut crate::generated::backend::writet1::State =
@@ -1423,7 +1395,7 @@ unsafe fn t1_stop_eexec() {
         ) as ::core::ffi::c_int;
         if !(c == 10 as ::core::ffi::c_int || c == 13 as ::core::ffi::c_int) {
             if (*__tekai_state_generated_backend_writet1).last_hexbyte == 0 as ::core::ffi::c_int {
-                t1_puts(b"00\0" as *const u8 as *const ::core::ffi::c_char);
+                t1_put_plain(b"00");
             } else {
                 crate::utils::pdftex_fail_args(
                     b"unexpected data after eexec\0" as *const u8 as *const ::core::ffi::c_char,
@@ -1903,34 +1875,6 @@ unsafe fn t1_scan_param() {
     }
     t1_scan_keys();
 }
-unsafe fn copy_glyph_names(
-    mut glyph_names: *mut *mut ::core::ffi::c_char,
-    mut a: ::core::ffi::c_int,
-    mut b: ::core::ffi::c_int,
-) {
-    let __tekai_state_generated_backend_writettf: *mut crate::generated::backend::writettf::State =
-        unsafe { crate::generated::backend::writettf::state() };
-
-    if *glyph_names.offset(b as isize)
-        != &raw mut (*__tekai_state_generated_backend_writettf).notdef as *mut ::core::ffi::c_char
-    {
-        if !(*glyph_names.offset(b as isize)).is_null() {
-            free(*glyph_names.offset(b as isize) as *mut ::core::ffi::c_void);
-        }
-        let ref mut fresh49 = *glyph_names.offset(b as isize);
-        *fresh49 = ::core::ptr::null_mut::<::core::ffi::c_char>();
-        let ref mut fresh50 = *glyph_names.offset(b as isize);
-        *fresh50 =
-            &raw mut (*__tekai_state_generated_backend_writettf).notdef as *mut ::core::ffi::c_char;
-    }
-    if *glyph_names.offset(a as isize)
-        != &raw mut (*__tekai_state_generated_backend_writettf).notdef as *mut ::core::ffi::c_char
-    {
-        let ref mut fresh51 = *glyph_names.offset(b as isize);
-        *fresh51 =
-            xstrdup(*glyph_names.offset(a as isize) as const_string) as *mut ::core::ffi::c_char;
-    }
-}
 unsafe fn t1_written_suffix<'a>(start: *const ::core::ffi::c_char) -> &'a [u8] {
     let __tekai_state_generated_backend_writet1: *mut crate::generated::backend::writet1::State =
         unsafe { crate::generated::backend::writet1::state() };
@@ -2002,307 +1946,75 @@ unsafe fn t1_copy_scan_word(bytes: &[u8]) {
         .add(bytes.len()) = 0;
 }
 
-unsafe fn t1_builtin_enc() -> *mut *mut ::core::ffi::c_char {
-    let __tekai_state_generated_backend_writet1: *mut crate::generated::backend::writet1::State =
-        unsafe { crate::generated::backend::writet1::state() };
-    let __tekai_state_generated_backend_writettf: *mut crate::generated::backend::writettf::State =
-        unsafe { crate::generated::backend::writettf::state() };
+unsafe fn t1_notdef() -> *mut c_char {
+    (&raw mut (*crate::generated::backend::writettf::state()).notdef).cast()
+}
 
-    let mut i: ::core::ffi::c_int = 0;
-    let mut a: ::core::ffi::c_int = 0;
-    let mut b: ::core::ffi::c_int = 0;
-    let mut c: ::core::ffi::c_int = 0;
-    let mut counter: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    let mut r: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut p: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut glyph_names: *mut *mut ::core::ffi::c_char =
-        ::core::ptr::null_mut::<*mut ::core::ffi::c_char>();
-    glyph_names = xmalloc(
-        (256 as size_t).wrapping_mul(::core::mem::size_of::<*mut ::core::ffi::c_char>() as size_t),
-    ) as *mut *mut ::core::ffi::c_char;
-    i = 0 as ::core::ffi::c_int;
-    while i < 256 as ::core::ffi::c_int {
-        let ref mut fresh43 = *glyph_names.offset(i as isize);
-        *fresh43 =
-            &raw mut (*__tekai_state_generated_backend_writettf).notdef as *mut ::core::ffi::c_char;
-        i += 1;
-    }
-    if str_suffix(
-        (*__tekai_state_generated_backend_writet1).t1_line_array,
-        (*__tekai_state_generated_backend_writet1).t1_line_ptr,
-        b"def\0" as *const u8 as *const ::core::ffi::c_char,
-    ) != 0
+unsafe fn t1_builtin_enc() -> Type1Encoding {
+    let state = state();
+    let mut names = Type1Encoding::new();
+    // The caller found /Encoding at the start of this initialized line. Test
+    // for '[' before 'def' so a complete one-line vector is a literal too.
+    let header = t1_written_suffix((*state).t1_line_array.add(b"/Encoding".len()));
+    let body = header.trim_ascii_start();
+    let literal = body.strip_prefix(b"[");
+    let declaration = body
+        .split(|&b| b == b'%')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii_end();
+    if literal.is_none() && declaration.ends_with(b" def") && !declaration.starts_with(b"256 array")
     {
-        let encoding = t1_scan_field(predefined_encoding(t1_written_suffix(
-            (*__tekai_state_generated_backend_writet1)
-                .t1_line_array
-                .add(b"/Encoding".len()),
-        )));
-        t1_copy_scan_word(encoding.unwrap_or_default());
-        if encoding.is_some()
-            && strcmp(
-                (*__tekai_state_generated_backend_writet1).t1_buf_array,
-                b"StandardEncoding\0" as *const u8 as *const ::core::ffi::c_char,
-            ) == 0 as ::core::ffi::c_int
-        {
-            (*__tekai_state_generated_backend_writet1).t1_encoding = ENC_STANDARD;
-            i = 0 as ::core::ffi::c_int;
-            while i < 256 as ::core::ffi::c_int {
-                if (*__tekai_state_generated_backend_writet1).standard_glyph_names[i as usize]
-                    != &raw mut (*__tekai_state_generated_backend_writettf).notdef
-                        as *mut ::core::ffi::c_char
-                        as *const ::core::ffi::c_char
-                {
-                    let ref mut fresh44 = *glyph_names.offset(i as isize);
-                    *fresh44 = xstrdup(
-                        (*__tekai_state_generated_backend_writet1).standard_glyph_names[i as usize],
-                    ) as *mut ::core::ffi::c_char;
-                }
-                i += 1;
-            }
-            return glyph_names;
+        let first = t1_scan_field(predefined_encoding(declaration));
+        if first != Some(b"StandardEncoding") {
+            t1_copy_scan_word(first.unwrap_or_default());
+            crate::utils::pdftex_fail_args(
+                c"cannot subset font (unknown predefined encoding `%s')".as_ptr(),
+                &[crate::utils::PrintfArg::from((*state).t1_buf_array)],
+            );
         }
-        crate::utils::pdftex_fail_args(
-            b"cannot subset font (unknown predefined encoding `%s')\0" as *const u8
-                as *const ::core::ffi::c_char,
-            &[crate::utils::PrintfArg::from(
-                (*__tekai_state_generated_backend_writet1).t1_buf_array,
-            )],
-        );
+        (*state).t1_encoding = ENC_STANDARD;
+        let notdef = t1_notdef();
+        for (code, &name) in (*state).standard_glyph_names.iter().enumerate() {
+            if name != notdef {
+                names
+                    .assign(code as i32, CStr::from_ptr(name).to_bytes())
+                    .unwrap_or_else(|err| {
+                        crate::utils::pdftex_fail_args(err.message().as_ptr(), &[])
+                    });
+            }
+        }
+        return names;
     }
-    (*__tekai_state_generated_backend_writet1).t1_encoding = ENC_BUILTIN;
-    if strncmp(
-        (*__tekai_state_generated_backend_writet1).t1_line_array,
-        b"/Encoding [\0" as *const u8 as *const ::core::ffi::c_char,
-        strlen(b"/Encoding [\0" as *const u8 as *const ::core::ffi::c_char),
-    ) == 0 as ::core::ffi::c_int
-        || strncmp(
-            (*__tekai_state_generated_backend_writet1).t1_line_array,
-            b"/Encoding[\0" as *const u8 as *const ::core::ffi::c_char,
-            strlen(b"/Encoding[\0" as *const u8 as *const ::core::ffi::c_char),
-        ) == 0 as ::core::ffi::c_int
-    {
-        r = strchr(
-            (*__tekai_state_generated_backend_writet1).t1_line_array,
-            '[' as i32,
-        )
-        .offset(1 as ::core::ffi::c_int as isize);
-        if *r as ::core::ffi::c_int == ' ' as i32 {
-            r = r.offset(1);
+
+    (*state).t1_encoding = ENC_BUILTIN;
+    let is_literal = literal.is_some();
+    let mut line = literal.unwrap_or(header);
+    let mut next = 0;
+    loop {
+        let complete = if is_literal {
+            names.literal_line(line, &mut next)
+        } else {
+            names.program_line(line)
         }
-        loop {
-            while *r as ::core::ffi::c_int == '/' as i32 {
-                p = (*__tekai_state_generated_backend_writet1).t1_buf_array
-                    as *mut ::core::ffi::c_char;
-                r = r.offset(1);
-                while *r as ::core::ffi::c_int != 32 as ::core::ffi::c_int
-                    && *r as ::core::ffi::c_int != 10 as ::core::ffi::c_int
-                    && *r as ::core::ffi::c_int != ']' as i32
-                    && *r as ::core::ffi::c_int != '/' as i32
-                {
-                    let fresh45 = r;
-                    r = r.offset(1);
-                    let fresh46 = p;
-                    p = p.offset(1);
-                    *fresh46 = *fresh45;
-                }
-                *p = 0 as ::core::ffi::c_char;
-                if *r as ::core::ffi::c_int == ' ' as i32 {
-                    r = r.offset(1);
-                }
-                if counter > 255 as ::core::ffi::c_int {
-                    crate::utils::pdftex_fail_args(
-                        b"encoding vector contains more than 256 names\0" as *const u8
-                            as *const ::core::ffi::c_char,
-                        &[],
-                    );
-                }
-                if strcmp(
-                    (*__tekai_state_generated_backend_writet1).t1_buf_array,
-                    &raw mut (*__tekai_state_generated_backend_writettf).notdef
-                        as *mut ::core::ffi::c_char,
-                ) != 0 as ::core::ffi::c_int
-                {
-                    let ref mut fresh47 = *glyph_names.offset(counter as isize);
-                    *fresh47 = xstrdup(
-                        (*__tekai_state_generated_backend_writet1).t1_buf_array as const_string,
-                    ) as *mut ::core::ffi::c_char;
-                }
-                counter += 1;
-            }
-            if *r as ::core::ffi::c_int != 10 as ::core::ffi::c_int
-                && *r as ::core::ffi::c_int != '%' as i32
-            {
-                if strncmp(
-                    r,
-                    b"] def\0" as *const u8 as *const ::core::ffi::c_char,
-                    strlen(b"] def\0" as *const u8 as *const ::core::ffi::c_char),
-                ) == 0 as ::core::ffi::c_int
-                    || strncmp(
-                        r,
-                        b"] readonly def\0" as *const u8 as *const ::core::ffi::c_char,
-                        strlen(b"] readonly def\0" as *const u8 as *const ::core::ffi::c_char),
-                    ) == 0 as ::core::ffi::c_int
-                {
-                    break;
-                }
-                r = strchr(
-                    (*__tekai_state_generated_backend_writet1).t1_line_array,
-                    0 as ::core::ffi::c_int,
-                )
-                .offset(-(1 as ::core::ffi::c_int as isize));
-                if *r as ::core::ffi::c_int == 10 as ::core::ffi::c_int {
-                    *r = 0 as ::core::ffi::c_char;
-                }
-                crate::utils::pdftex_fail_args(
-                    b"a name or `] def' or `] readonly def' expected: `%s'\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                    &[crate::utils::PrintfArg::from(
-                        (*__tekai_state_generated_backend_writet1).t1_line_array,
-                    )],
-                );
-            } else {
-                t1_getline();
-                r = (*__tekai_state_generated_backend_writet1).t1_line_array
-                    as *mut ::core::ffi::c_char;
-            }
+        .unwrap_or_else(|message| crate::utils::pdftex_fail_args(message.as_ptr(), &[]));
+        if complete {
+            return names;
         }
-    } else {
-        p = strchr(
-            (*__tekai_state_generated_backend_writet1).t1_line_array,
-            10 as ::core::ffi::c_int,
-        );
-        loop {
-            if *p as ::core::ffi::c_int == 10 as ::core::ffi::c_int {
-                t1_getline();
-                p = (*__tekai_state_generated_backend_writet1).t1_line_array
-                    as *mut ::core::ffi::c_char;
-            }
-            let bytes = t1_written_suffix(p);
-            let assignment = t1_scan_field(encoding_assignment(bytes)).filter(|parsed| {
-                parsed.name.first() == Some(&b'/') && (0..256).contains(&parsed.index)
-            });
-            let copy = if assignment.is_none() {
-                t1_scan_field(encoding_copy(bytes)).filter(|parsed| {
-                    (0..256).contains(&parsed.source) && (0..256).contains(&parsed.target)
-                })
-            } else {
-                None
-            };
-            let interval = if assignment.is_none() && copy.is_none() {
-                t1_scan_field(encoding_interval(bytes)).filter(|parsed| {
-                    (0..256).contains(&parsed.source)
-                        && (0..256).contains(&parsed.target)
-                        && (0..256).contains(&parsed.count)
-                })
-            } else {
-                None
-            };
-            if let Some(assignment) = assignment {
-                i = assignment.index;
-                t1_copy_scan_word(assignment.name);
-                if strcmp(
-                    (*__tekai_state_generated_backend_writet1)
-                        .t1_buf_array
-                        .offset(1 as ::core::ffi::c_int as isize),
-                    &raw mut (*__tekai_state_generated_backend_writettf).notdef
-                        as *mut ::core::ffi::c_char,
-                ) != 0 as ::core::ffi::c_int
-                {
-                    let ref mut fresh48 = *glyph_names.offset(i as isize);
-                    *fresh48 = xstrdup(
-                        (*__tekai_state_generated_backend_writet1)
-                            .t1_buf_array
-                            .offset(1 as ::core::ffi::c_int as isize)
-                            as const_string,
-                    ) as *mut ::core::ffi::c_char;
-                }
-                p = strstr(p, b" put\0" as *const u8 as *const ::core::ffi::c_char);
-                if p.is_null() {
-                    crate::utils::pdftex_fail_args(
-                        b"invalid pfb, no put found in dup\0" as *const u8
-                            as *const ::core::ffi::c_char,
-                        &[],
-                    );
-                }
-                p = p.offset(strlen(b" put\0" as *const u8 as *const ::core::ffi::c_char) as isize);
-                if *p as ::core::ffi::c_int == ' ' as i32 {
-                    p = p.offset(1);
-                }
-            } else if let Some(copy) = copy {
-                a = copy.source;
-                b = copy.target;
-                copy_glyph_names(glyph_names, a, b);
-                p = strstr(p, b" get put\0" as *const u8 as *const ::core::ffi::c_char);
-                if p.is_null() {
-                    crate::utils::pdftex_fail_args(
-                        b"invalid pfb, no get put found in dup dup\0" as *const u8
-                            as *const ::core::ffi::c_char,
-                        &[],
-                    );
-                }
-                p = p.offset(
-                    strlen(b" get put\0" as *const u8 as *const ::core::ffi::c_char) as isize,
-                );
-                if *p as ::core::ffi::c_int == ' ' as i32 {
-                    p = p.offset(1);
-                }
-            } else if let Some(interval) = interval {
-                a = interval.source;
-                c = interval.count;
-                b = interval.target;
-                if checked_span(i64::from(a), i64::from(c), 256).is_none()
-                    || checked_span(i64::from(b), i64::from(c), 256).is_none()
-                {
-                    crate::utils::pdftex_fail_args(
-                        b"invalid pfb, encoding interval out of range\0" as *const u8
-                            as *const ::core::ffi::c_char,
-                        &[],
-                    );
-                }
-                i = 0 as ::core::ffi::c_int;
-                while i < c {
-                    copy_glyph_names(glyph_names, a + i, b + i);
-                    i += 1;
-                }
-                p = strstr(
-                    p,
-                    b" putinterval\0" as *const u8 as *const ::core::ffi::c_char,
-                );
-                if p.is_null() {
-                    crate::utils::pdftex_fail_args(
-                        b"invalid pfb, no putinterval found in dup dup\0" as *const u8
-                            as *const ::core::ffi::c_char,
-                        &[],
-                    );
-                }
-                p = p.offset(
-                    strlen(b" putinterval\0" as *const u8 as *const ::core::ffi::c_char) as isize,
-                );
-                if *p as ::core::ffi::c_int == ' ' as i32 {
-                    p = p.offset(1);
-                }
-            } else if (p == (*__tekai_state_generated_backend_writet1).t1_line_array
-                || p > (*__tekai_state_generated_backend_writet1).t1_line_array
-                    && *p.offset(-(1 as ::core::ffi::c_int) as isize) as ::core::ffi::c_int
-                        == ' ' as i32)
-                && strcmp(p, b"def\n\0" as *const u8 as *const ::core::ffi::c_char)
-                    == 0 as ::core::ffi::c_int
-            {
-                return glyph_names;
-            } else {
-                while *p as ::core::ffi::c_int != ' ' as i32
-                    && *p as ::core::ffi::c_int != 10 as ::core::ffi::c_int
-                {
-                    p = p.offset(1);
-                }
-                if *p as ::core::ffi::c_int == ' ' as i32 {
-                    p = p.offset(1);
-                }
-            }
+        // All borrowed tokens were consumed before the line buffer is reused.
+        t1_getline();
+        if (*state).t1_in_eexec != 0 {
+            crate::utils::pdftex_fail_args(c"invalid pfb, unterminated encoding".as_ptr(), &[]);
         }
+        line = t1_written_suffix((*state).t1_line_array);
     }
-    return glyph_names;
+}
+
+// Each registered descriptor is visited once, after all its dictionaries.
+// The arena owns any allocations left behind by an earlier controlled exit.
+pub(super) unsafe fn release_builtin_encoding(fd: *mut fd_entry) {
+    let table = std::mem::replace(&mut (*fd).builtin_glyph_names, std::ptr::null_mut());
+    drop(LegacyEncoding::from_raw(table, t1_notdef()));
 }
 unsafe fn t1_check_end() {
     let __tekai_state_generated_backend_writet1: *mut crate::generated::backend::writet1::State =
@@ -3457,107 +3169,35 @@ unsafe fn cs_mark(mut cs_name: *const ::core::ffi::c_char, mut subr: ::core::ffi
         }
     };
 }
-unsafe fn comp_t1_glyphs(
-    mut pa: *const ::core::ffi::c_void,
-    mut pb: *const ::core::ffi::c_void,
-    mut p: *mut ::core::ffi::c_void,
-) -> ::core::ffi::c_int {
-    return strcmp(
-        *(pa as *const *const ::core::ffi::c_char),
-        *(pb as *const *const ::core::ffi::c_char),
-    );
-}
-unsafe fn create_t1_glyph_tree(mut glyph_names: *mut *mut ::core::ffi::c_char) -> *mut avl_table {
-    let __tekai_state_generated_backend_avlstuff: *mut crate::generated::backend::avlstuff::State =
-        unsafe { crate::generated::backend::avlstuff::state() };
-    let __tekai_state_generated_backend_writet1: *mut crate::generated::backend::writet1::State =
-        unsafe { crate::generated::backend::writet1::state() };
-    let __tekai_state_generated_backend_writettf: *mut crate::generated::backend::writettf::State =
-        unsafe { crate::generated::backend::writettf::state() };
-
-    let mut i: ::core::ffi::c_int = 0;
-    let mut aa: *mut *mut ::core::ffi::c_void = ::core::ptr::null_mut::<*mut ::core::ffi::c_void>();
-
-    (*__tekai_state_generated_backend_writet1).local_create_t1_glyph_tree_3011_gl_tree = avl_create(
-        Some(
-            comp_t1_glyphs
-                as unsafe fn(
-                    *const ::core::ffi::c_void,
-                    *const ::core::ffi::c_void,
-                    *mut ::core::ffi::c_void,
-                ) -> ::core::ffi::c_int,
-        ),
-        NULL,
-        &raw mut (*__tekai_state_generated_backend_avlstuff).avl_xallocator,
-    );
-    if (*__tekai_state_generated_backend_writet1)
-        .local_create_t1_glyph_tree_3011_gl_tree
-        .is_null() as ::core::ffi::c_int as ::core::ffi::c_long
-        != 0
-    {
-        __assert_rtn(
-            b"create_t1_glyph_tree\0" as *const u8 as *const ::core::ffi::c_char,
-            b"writet1.c\0" as *const u8 as *const ::core::ffi::c_char,
-            1299 as ::core::ffi::c_int,
-            b"gl_tree != NULL\0" as *const u8 as *const ::core::ffi::c_char,
-        );
-    } else {
-    };
-    i = 0 as ::core::ffi::c_int;
-    while i < 256 as ::core::ffi::c_int {
-        if *glyph_names.offset(i as isize)
-            != &raw mut (*__tekai_state_generated_backend_writettf).notdef
-                as *mut ::core::ffi::c_char
-            && (avl_find(
-                (*__tekai_state_generated_backend_writet1).local_create_t1_glyph_tree_3011_gl_tree,
-                glyph_names.offset(i as isize) as *mut *mut ::core::ffi::c_char
-                    as *const ::core::ffi::c_void,
-            ) as *mut *mut ::core::ffi::c_char)
-                .is_null()
-        {
-            aa = avl_probe(
-                (*__tekai_state_generated_backend_writet1).local_create_t1_glyph_tree_3011_gl_tree,
-                glyph_names.offset(i as isize) as *mut *mut ::core::ffi::c_char
-                    as *mut ::core::ffi::c_void,
-            );
-            if aa.is_null() as ::core::ffi::c_int as ::core::ffi::c_long != 0 {
-                __assert_rtn(
-                    b"create_t1_glyph_tree\0" as *const u8 as *const ::core::ffi::c_char,
-                    b"writet1.c\0" as *const u8 as *const ::core::ffi::c_char,
-                    1305 as ::core::ffi::c_int,
-                    b"aa != NULL\0" as *const u8 as *const ::core::ffi::c_char,
-                );
-            } else {
-            };
+unsafe fn write_subset_encoding(names: &Type1Encoding, used: *mut avl_table) {
+    t1_put_plain(b"/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n");
+    // Preserve glyph-name order, including every encoded alias of a used
+    // glyph. A reverse lookup keyed only by name loses all but its first code.
+    let mut entries = Vec::new();
+    for code in 0..=u8::MAX {
+        let name = names.name(code);
+        if name != c".notdef" && !avl_find(used, name.as_ptr().cast()).is_null() {
+            entries.push((name.to_bytes(), code));
         }
-        i += 1;
     }
-    return (*__tekai_state_generated_backend_writet1).local_create_t1_glyph_tree_3011_gl_tree;
-}
-unsafe fn destroy_t1_glyph_tree(mut gl_tree: *mut avl_table) {
-    if gl_tree.is_null() as ::core::ffi::c_int as ::core::ffi::c_long != 0 {
-        __assert_rtn(
-            b"destroy_t1_glyph_tree\0" as *const u8 as *const ::core::ffi::c_char,
-            b"writet1.c\0" as *const u8 as *const ::core::ffi::c_char,
-            1313 as ::core::ffi::c_int,
-            b"gl_tree != NULL\0" as *const u8 as *const ::core::ffi::c_char,
-        );
-    } else {
-    };
-    avl_destroy(gl_tree, None);
+    if entries.is_empty() {
+        t1_put_plain(b"dup 0 /.notdef put\n");
+    }
+    entries.sort_unstable();
+    for (name, code) in entries {
+        t1_put_plain(format!("dup {code} /").as_bytes());
+        t1_put_plain(name);
+        t1_put_plain(b" put\n");
+    }
+    t1_put_plain(b"readonly def\n");
 }
 unsafe fn t1_subset_ascii_part() {
     let __tekai_state_generated_backend_writet1: *mut crate::generated::backend::writet1::State =
         unsafe { crate::generated::backend::writet1::state() };
     let __tekai_state_utils: *mut crate::utils::State = unsafe { crate::utils::state() };
 
-    let mut j: ::core::ffi::c_int = 0;
-    let mut p: *mut ::core::ffi::c_int = ::core::ptr::null_mut::<::core::ffi::c_int>();
-    let mut glyph: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
-    let mut gg: *mut *mut ::core::ffi::c_char = ::core::ptr::null_mut::<*mut ::core::ffi::c_char>();
-    let mut glyph_names: *mut *mut ::core::ffi::c_char =
-        ::core::ptr::null_mut::<*mut ::core::ffi::c_char>();
-    let mut gl_tree: *mut avl_table = ::core::ptr::null_mut::<avl_table>();
+    let mut p: *mut ::core::ffi::c_int;
+    let mut glyph: *mut ::core::ffi::c_char;
     let mut t: avl_traverser = avl_traverser {
         avl_table: ::core::ptr::null_mut::<avl_table>(),
         avl_node: ::core::ptr::null_mut::<avl_node>(),
@@ -3619,8 +3259,8 @@ unsafe fn t1_subset_ascii_part() {
         }
         t1_getline();
     }
-    glyph_names = t1_builtin_enc();
-    (*(*__tekai_state_generated_backend_writet1).fd_cur).builtin_glyph_names = glyph_names;
+    let names = t1_builtin_enc();
+    let fd = (*__tekai_state_generated_backend_writet1).fd_cur;
     if (*(*(*__tekai_state_generated_backend_writet1).fd_cur).fm).type_0 as ::core::ffi::c_int
         & F_SUBSETTED
         != 0 as ::core::ffi::c_int
@@ -3652,14 +3292,17 @@ unsafe fn t1_subset_ascii_part() {
                 (*(*__tekai_state_generated_backend_writet1).fd_cur).tx_tree,
             ) as *mut ::core::ffi::c_int;
             while !p.is_null() {
-                if (avl_find(
-                    (*(*__tekai_state_generated_backend_writet1).fd_cur).gl_tree,
-                    *glyph_names.offset(*p as isize) as *const ::core::ffi::c_void,
-                ) as *mut ::core::ffi::c_char)
+                let code = u8::try_from(*p).unwrap_or_else(|_| {
+                    crate::utils::pdftex_fail_args(
+                        c"invalid pfb, encoding index out of range".as_ptr(),
+                        &[],
+                    )
+                });
+                let name = names.name(code);
+                if (avl_find((*fd).gl_tree, name.as_ptr().cast()) as *mut ::core::ffi::c_char)
                     .is_null()
                 {
-                    glyph = xstrdup(*glyph_names.offset(*p as isize) as const_string)
-                        as *mut ::core::ffi::c_char;
+                    glyph = xstrdup(name.as_ptr()) as *mut ::core::ffi::c_char;
                     aa = avl_probe(
                         (*(*__tekai_state_generated_backend_writet1).fd_cur).gl_tree,
                         glyph as *mut ::core::ffi::c_void,
@@ -3701,41 +3344,17 @@ unsafe fn t1_subset_ascii_part() {
     if (*__tekai_state_generated_backend_writet1).t1_encoding as ::core::ffi::c_uint
         == ENC_STANDARD as ::core::ffi::c_int as ::core::ffi::c_uint
     {
-        t1_puts(b"/Encoding StandardEncoding def\n\0" as *const u8 as *const ::core::ffi::c_char);
+        t1_put_plain(b"/Encoding StandardEncoding def\n");
     } else {
-        t1_puts(
-            b"/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n\0" as *const u8
-                as *const ::core::ffi::c_char,
-        );
-        gl_tree = create_t1_glyph_tree(glyph_names);
-        avl_t_init(
-            &raw mut t,
-            (*(*__tekai_state_generated_backend_writet1).fd_cur).gl_tree,
-        );
-        j = 0 as ::core::ffi::c_int;
-        glyph = avl_t_first(
-            &raw mut t,
-            (*(*__tekai_state_generated_backend_writet1).fd_cur).gl_tree,
-        ) as *mut ::core::ffi::c_char;
-        while !glyph.is_null() {
-            gg = avl_find(gl_tree, &raw mut glyph as *const ::core::ffi::c_void)
-                as *mut *mut ::core::ffi::c_char;
-            if !gg.is_null() {
-                t1_printf(
-                    b"dup %i /%s put\n\0" as *const u8 as *const ::core::ffi::c_char,
-                    gg.offset_from(glyph_names) as ::core::ffi::c_long as ::core::ffi::c_int,
-                    *gg,
-                );
-                j += 1;
-            }
-            glyph = avl_t_next(&raw mut t) as *mut ::core::ffi::c_char;
-        }
-        destroy_t1_glyph_tree(gl_tree);
-        if j == 0 as ::core::ffi::c_int {
-            t1_puts(b"dup 0 /.notdef put\n\0" as *const u8 as *const ::core::ffi::c_char);
-        }
-        t1_puts(b"readonly def\n\0" as *const u8 as *const ::core::ffi::c_char);
+        write_subset_encoding(&names, (*fd).gl_tree);
     }
+    // The descriptor can be shared by several later ToUnicode consumers.
+    // Only allocation-arena buffers cross this translated ownership boundary.
+    (*fd).builtin_glyph_names = names
+        .export_legacy(t1_notdef())
+        .unwrap_or_else(|err| crate::utils::pdftex_fail_args(err.message().as_ptr(), &[]))
+        .into_raw();
+    drop(names);
     loop {
         t1_getline();
         t1_scan_param();
@@ -4900,6 +4519,55 @@ mod tests {
         wire.extend_from_slice(bytes);
     }
 
+    #[test]
+    fn type1_reader_stops_at_the_encoding_boundary_in_pfa_and_pfb() {
+        for (input, standard) in [
+            (b"/Encoding StandardEncoding def\n".as_slice(), true),
+            (b"   /Encoding StandardEncoding readonly def % font\n", true),
+            (b"/Encoding[/A/B/.notdef] def\n", false),
+            (
+                b"/Encoding [\n/A% /ignored\n\0/B/.notdef] readonly def\n",
+                false,
+            ),
+            (
+                b"/Encoding 256 array dup 0 /A put dup 1 /B put def\n",
+                false,
+            ),
+        ] {
+            for binary in [false, true] {
+                let mut clear = input.to_vec();
+                clear.extend_from_slice(b"currentdict end\n");
+                let mut wire = Vec::new();
+                if binary {
+                    append_pfb_test_segment(&mut wire, 1, &clear);
+                    wire.extend_from_slice(&[128, 3]);
+                } else {
+                    wire = clear;
+                }
+                crate::invocation_state::with_fixture(|| {
+                    let mut streams = crate::stdio::StreamSession::new();
+                    streams.as_mut().scope(|| unsafe {
+                        let state = super::state();
+                        (*state).t1_file = type1_test_stream(&wire);
+                        super::t1_check_pfa();
+                        super::t1_getline();
+                        let names = super::t1_builtin_enc();
+                        assert_eq!((*state).t1_encoding == super::ENC_STANDARD, standard);
+                        super::t1_getline();
+                        assert_eq!(
+                            super::t1_written_suffix((*state).t1_line_array),
+                            b"currentdict end\n"
+                        );
+                        let start = if standard { 65 } else { 0 };
+                        assert_eq!(names.name(start), c"A");
+                        assert_eq!(names.name(start + 1), c"B");
+                        assert_eq!(names.name(2), c".notdef");
+                    });
+                });
+            }
+        }
+    }
+
     // Test callers retain the actual core and stream scopes throughout access.
     unsafe fn check_type1_wrapped_cipher(
         state: *mut super::State,
@@ -5328,7 +4996,6 @@ pub(crate) struct State {
     cc_tab: [cc_entry; 66],
     is_cc_init: boolean,
     local_cs_mark_2648_lastargOtherSubr3: integer,
-    local_create_t1_glyph_tree_3011_gl_tree: *mut avl_table,
 }
 
 #[inline(always)]
@@ -5336,7 +5003,7 @@ fn __tekai_require_copy<T: Copy>() {}
 
 pub(crate) struct StateInitialization {
     destination: *mut State,
-    initialized: [bool; 57],
+    initialized: [bool; 56],
 }
 #[inline]
 unsafe fn drop_initialized<T>(pointer: *mut T) {
@@ -5348,11 +5015,6 @@ unsafe fn drop_initialized<T>(pointer: *mut T) {
 impl Drop for StateInitialization {
     fn drop(&mut self) {
         unsafe {
-            if self.initialized[56] {
-                drop_initialized(core::ptr::addr_of_mut!(
-                    (*self.destination).local_create_t1_glyph_tree_3011_gl_tree
-                ));
-            }
             if self.initialized[55] {
                 drop_initialized(core::ptr::addr_of_mut!(
                     (*self.destination).local_cs_mark_2648_lastargOtherSubr3
@@ -5546,7 +5208,7 @@ impl StateInitialization {
     pub(crate) unsafe fn begin(destination: *mut State) -> Self {
         Self {
             destination,
-            initialized: [false; 57],
+            initialized: [false; 56],
         }
     }
     pub(crate) fn disarm(&mut self) {
@@ -6050,12 +5712,6 @@ impl StateInitialization {
         core::ptr::addr_of_mut!((*destination).local_cs_mark_2648_lastargOtherSubr3)
             .write(3 as integer);
         self.initialized[55] = true;
-        const {
-            assert!(core::mem::size_of::<*mut avl_table>() <= 16 * 1024);
-        }
-        core::ptr::addr_of_mut!((*destination).local_create_t1_glyph_tree_3011_gl_tree)
-            .write(::core::ptr::null::<avl_table>() as *mut avl_table);
-        self.initialized[56] = true;
     }
     pub(crate) unsafe fn initialize_fixups(
         &mut self,

@@ -210,6 +210,10 @@ retain the shared test guard at the start of each test, since some tests
 temporarily change process-wide environment variables. Module-name filters
 replace the former individual `--test compiler_*` targets. CLI and lint test
 targets, including the dependency-free `cli_self_contained` gate, are unchanged.
+Integration fixtures should use `common::unique_temp_dir` from
+`tests/common/mod.rs`, which reserves
+ownership with atomic directory creation. PID/timestamp names alone can collide
+under parallel tests. Each fixture remains responsible for its cleanup.
 
 Editor-only changes have focused gates in their package directories:
 
@@ -345,6 +349,27 @@ scheduled pass; direct library calls also release their font/image resources
 per invocation. Investigate
 heap-tool warnings by ownership and repeated live measurements rather than
 treating every at-exit allocation as a growing leak.
+
+The Type 1 subsetter reads built-in encodings one physical line at a time.
+The 256 slots share immutable glyph names during edits. Overlapping copies
+read the original slots, and assigning `.notdef` clears the previous name.
+The subset preserves each character code for a used glyph. Font descriptors
+keep the final names until all shared font dictionaries have written their
+ToUnicode maps. The invocation arena handles cleanup on an early exit.
+Run `cargo test -p tekai-engine --locked type1` to exercise the parser and
+inspect the resulting font and Unicode mappings in a generated PDF.
+
+Preview snapshots reuse unchanged source bytes only with a matching file
+identity, change time, size and modification time. Reads validate metadata
+before and after capture; missing identity information forces a reread.
+These receipts are diff hints, not a snapshot-filesystem guarantee or authority
+for final-build caching. Watch lint failures trigger full-project retries,
+including previously failed and newly changed external dependencies, until
+clean; a successful unrelated edit cannot clear an outstanding failure.
+Read-only source discovery retires removed external inputs without relying on
+stale build-state dependencies. Failed discovery retains the previous failures;
+recorder-only inputs remain conservative retry targets. This does not expand
+the source-admission policy used by the formatter or `check --fix`.
 
 The pinned Rust decoder in `vendor/fdeflate` retains upstream attribution,
 MIT/Apache-2.0 licenses and regression fixtures. Its local short-distance match

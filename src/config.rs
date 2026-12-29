@@ -41,7 +41,7 @@ quiet = false
 # TEXINDEXSTYLE = "styles//:"
 # TEXMFHOME = "~/Library/texmf"
 # TEXMFLOCAL = "/usr/local/texlive/texmf-local"
-# TEKAI_TEXMF_MODE = "bundled" # disable automatic personal/site trees
+# TEKAI_TEXMF_MODE = "bundled" # disable shared trees and installed packages
 
 [lint]
 indent_size = 4

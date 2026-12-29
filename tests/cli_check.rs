@@ -1,3 +1,6 @@
+mod common;
+
+use common::unique_temp_dir;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -7,7 +10,6 @@ use serde_json::Value;
 #[test]
 fn check_fix_rewrites_before_reporting_remaining_diagnostics() {
     let root = unique_temp_dir("tekai-cli-check-fix");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     fs::write(&source, "Text $x$.\n\\begin{proof}\n").expect("failed to write TeX source");
 
@@ -125,7 +127,6 @@ fn check_always_lints_the_explicit_root() {
 #[test]
 fn check_report_json_contains_the_diagnostics_that_gate_the_build() {
     let root = unique_temp_dir("tekai-cli-check-json-diagnostics");
-    fs::create_dir_all(&root).expect("failed to create source directory");
     let main = root.join("main.tex");
     fs::write(&main, "\\begin{proof}\n").expect("failed to write root TeX source");
 
@@ -169,7 +170,6 @@ fn check_report_json_contains_the_diagnostics_that_gate_the_build() {
 #[test]
 fn quiet_build_failures_keep_tex_error_context_and_check_diagnostics() {
     let root = unique_temp_dir("tekai-cli-engine-error");
-    fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("main.tex"),
         "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n",
@@ -206,17 +206,4 @@ fn quiet_build_failures_keep_tex_error_context_and_check_diagnostics() {
         }
     }
     let _ = fs::remove_dir_all(root);
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

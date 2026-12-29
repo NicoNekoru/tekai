@@ -44,12 +44,22 @@ cargo install --path . --locked
 
 No TeX installation is needed for documents supported by the bundled runtime.
 See [the package manifest](runtime/packages.lock.json) for its contents.
-Personal and site-wide packages in `TEXMFHOME` and `TEXMFLOCAL` are shared with
-other TeX installations. `TEKAI_TEXMF_MODE=bundled` disables these automatic
-addition trees. Explicit project packages can be supplied through `TEXINPUTS`.
-Use `tekai locate package.sty --report-json` to inspect native file lookup. Workflows
-that need Biber, MakeIndex, or converters are not built in; they fail unless
-you explicitly opt into installed programs with `--external-tools`.
+Tekai uses project files, `TEXINPUTS`, and personal and site-wide packages in
+`TEXMFHOME` and `TEXMFLOCAL`. When the native engine reports a missing package
+in a terminal, choose `y` to install its runtime files from CTAN, `local` to
+link an existing file, or press Enter to decline. Tekai retries the build
+after installation. To prepare packages in advance, run
+
+```sh
+tekai install lipsum
+tekai install --local ~/styles/myjournal.sty
+tekai locate myjournal.sty --report-json
+```
+
+[Installed packages](docs/usage.md#installing-packages) work offline across
+projects. `TEKAI_TEXMF_MODE=bundled` disables shared and installed packages
+while keeping explicit paths. Workflows that need Biber, MakeIndex, or
+converters require opting into installed programs with `--external-tools`.
 
 Compile a paper:
 

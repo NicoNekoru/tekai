@@ -10,6 +10,7 @@ inputs, home directories and caches live in one temporary fixture directory.
 
 import argparse
 from collections import Counter
+from contextlib import closing
 import hashlib
 import json
 import math
@@ -28,11 +29,11 @@ import zlib
 
 from audit_runtime import Audit, CASES as AUDIT_CASES, png_chunk
 from owned_process import OwnedProcess
-from runtime_fixtures import document, pad, png
+from runtime_fixtures import document, math_document, math_text_matches, pad, png
 
 REPO = Path(__file__).resolve().parent.parent
-QUICK_CASES = ('lookup', 'lint', 'input-identity', 'png', 'jpeg', 'preview', 'runtime', 'images')
-FULL_CASES = (*AUDIT_CASES, 'jpeg', 'runtime', 'images', 'watch-retention')
+QUICK_CASES = ('lookup', 'lint', 'input-identity', 'png', 'jpeg', 'preview', 'runtime', 'math-build', 'images')
+FULL_CASES = (*AUDIT_CASES, 'jpeg', 'runtime', 'math-build', 'images', 'watch-retention')
 MAX_STDOUT_BYTES = 1024 * 1024
 LOG_TAIL_BYTES = 8192
 HASH_CHUNK_BYTES = 1024 * 1024
@@ -420,6 +421,9 @@ def verdict(case, values):
         check('format check reports only the expected warnings',
               len(diagnostics) == values.get('warning_count')
               and all(item.get('severity') == 'warning' for item in diagnostics))
+    elif case == 'math-build':
+        check('each change produces a PDF', values.get('compiled') is True)
+        check('every page has the expected text and formula', values.get('text_matches') is True)
     elif case == 'runtime-cache-hit':
         check('first build compiles', values.get('first', {}).get('skipped') is False)
         check('unchanged second build skips TeX', values.get('second', {}).get('skipped') is True
@@ -1199,6 +1203,50 @@ class PerformanceCI(Audit):
                 first = self.parsed(self.run(command, project, env, measured=True))
                 second = self.parsed(self.run(command, project, env, measured=True))
                 self.record('runtime-cache-hit', tree_kind=kind, directories=count, first=first, second=second)
+
+    def math_build(self):
+        """Measure changed exact builds, including launch, outside PDF validation."""
+        if not self.needs_pdftext('math-build'):
+            return
+        # Reuse the paired benchmark's blocking exit observer and timeout
+        # cleanup. Polling at 5 ms cannot resolve a 10 ms target accurately.
+        from benchmark_runtime import Supervisor
+        captures = self.project('math-captures')
+        with closing(Supervisor(captures, self.args.timeout, time.monotonic() + 600)) as timer:
+            self.measure_math_builds(timer)
+
+    def measure_math_builds(self, timer):
+        for pages in (1, 50):
+            project = self.project(f'math-{pages}')
+            command = self.build_command(project)
+            env = self.environment(project)
+            samples = []
+            count = 20
+            for edit in range(count + 1):
+                document(project, math_document(edit, pages))
+                # Supervisor raises on a nonzero exit, timeout or truncated capture.
+                result = timer.execute(command, project, env)
+                wall_ms = result['seconds'] * 1000
+                build = self.parsed(dict(result, code=0))
+                compiled = (not build['skipped'] and build['tex_runs'] > 0
+                            and build.get('pdf_tex_runs', 0) > 0)
+                matches = math_text_matches(self.text(project), edit, pages)
+                self.record('math-build', pages=pages, edit=edit, compiled=compiled,
+                            text_matches=matches, build=build, observed_wall_ms=wall_ms,
+                            math_command_id=result['command_id'])
+                if not compiled or not matches:
+                    return
+                tex_ms = sum(item['tex_elapsed_ms'] for item in build['passes'])
+                print(f'math-build pages={pages} edit={edit} observed_ms={wall_ms:.3f} '
+                      f'build_ms={build["elapsed_ms"]:.3f} tex_ms={tex_ms:.3f} '
+                      f'passes={build["tex_runs"]}', flush=True)
+                if edit:
+                    samples.append(wall_ms)
+            samples.sort()
+            print(f'math-build pages={pages} edits={count} '
+                  f'median_ms={(samples[(count-1)//2] + samples[count//2])/2:.3f} '
+                  f'p95_ms={samples[math.ceil(count * .95)-1]:.3f} '
+                  f'under_10ms={sum(t < 10 for t in samples)}', flush=True)
 
     def images(self):
         for count in ([1, 4] if self.args.quick else [1, 8, 32]):

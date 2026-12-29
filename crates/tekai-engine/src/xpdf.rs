@@ -26,10 +26,9 @@ const PDF_STRING_REF: &[u8] = b"ref\0";
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CacheCloneCounts {
+struct CacheBuildCounts {
     object_dict: usize,
-    object_stream: usize,
-    object_stream_bytes: usize,
+    object_stream_views: usize,
     stream_dict: usize,
     page_group: usize,
     page_resources: usize,
@@ -37,11 +36,10 @@ struct CacheCloneCounts {
 
 #[cfg(test)]
 thread_local! {
-    static CACHE_CLONES: std::cell::Cell<CacheCloneCounts> = const {
-        std::cell::Cell::new(CacheCloneCounts {
+    static CACHE_BUILDS: std::cell::Cell<CacheBuildCounts> = const {
+        std::cell::Cell::new(CacheBuildCounts {
             object_dict: 0,
-            object_stream: 0,
-            object_stream_bytes: 0,
+            object_stream_views: 0,
             stream_dict: 0,
             page_group: 0,
             page_resources: 0,
@@ -49,9 +47,47 @@ thread_local! {
     };
 }
 
+/// Most compatibility values remain inline. Only stream views need shared
+/// immutable ownership, so scalar lookups do not acquire a new allocation.
+#[derive(Clone)]
+enum ObjectValue {
+    Owned(LoObject),
+    Shared(Rc<LoObject>),
+}
+
+impl From<LoObject> for ObjectValue {
+    fn from(value: LoObject) -> Self {
+        Self::Owned(value)
+    }
+}
+
+impl std::ops::Deref for ObjectValue {
+    type Target = LoObject;
+
+    fn deref(&self) -> &LoObject {
+        match self {
+            Self::Owned(value) => value,
+            Self::Shared(value) => value,
+        }
+    }
+}
+
+impl ObjectValue {
+    fn share(&mut self) -> Rc<LoObject> {
+        if let Self::Owned(value) = self {
+            let value = std::mem::replace(value, LoObject::Null);
+            *self = Self::Shared(Rc::new(value));
+        }
+        let Self::Shared(value) = self else {
+            unreachable!();
+        };
+        Rc::clone(value)
+    }
+}
+
 #[repr(C)]
 pub struct Object {
-    value: LoObject,
+    value: ObjectValue,
     doc: *mut PDFDoc,
     dict_cache: Option<OwnedBox<Dict>>,
     stream_cache: Option<OwnedBox<Stream>>,
@@ -68,7 +104,7 @@ pub struct Dict {
 
 #[repr(C)]
 pub struct Stream {
-    stream: LoStream,
+    value: Rc<LoObject>,
     doc: *mut PDFDoc,
     pos: usize,
     dict_cache: Option<OwnedBox<Dict>>,
@@ -250,6 +286,7 @@ pub struct Page {
     trim_box: Rect,
     art_box: Rect,
     rotate: c_int,
+    // Unmaterialized dictionaries move into their cached wrappers on first use.
     resources: Option<LoDictionary>,
     group: Option<LoDictionary>,
     resources_cache: Option<OwnedBox<Dict>>,
@@ -291,7 +328,7 @@ pub struct Rect {
 impl Object {
     fn new(value: LoObject, doc: *mut PDFDoc) -> Self {
         Self {
-            value,
+            value: value.into(),
             doc,
             dict_cache: None,
             stream_cache: None,
@@ -300,8 +337,8 @@ impl Object {
         }
     }
 
-    fn reset(&mut self, value: LoObject, doc: *mut PDFDoc) {
-        self.value = value;
+    fn reset(&mut self, value: impl Into<ObjectValue>, doc: *mut PDFDoc) {
+        self.value = value.into();
         self.doc = doc;
         self.dict_cache = None;
         self.stream_cache = None;
@@ -311,13 +348,13 @@ impl Object {
 
     fn dict(&mut self) -> Option<*mut Dict> {
         if self.dict_cache.is_none() {
-            let dict = match &self.value {
+            let dict = match &*self.value {
                 LoObject::Dictionary(dict) => dict.clone(),
                 LoObject::Stream(stream) => stream.dict.clone(),
                 _ => return None,
             };
             #[cfg(test)]
-            CACHE_CLONES.with(|counts| {
+            CACHE_BUILDS.with(|counts| {
                 let mut value = counts.get();
                 value.object_dict += 1;
                 counts.set(value);
@@ -329,18 +366,17 @@ impl Object {
 
     fn stream(&mut self) -> Option<*mut Stream> {
         if self.stream_cache.is_none() {
-            let stream = match &self.value {
-                LoObject::Stream(stream) => stream.clone(),
-                _ => return None,
-            };
+            if !matches!(&*self.value, LoObject::Stream(_)) {
+                return None;
+            }
+            let value = self.value.share();
             #[cfg(test)]
-            CACHE_CLONES.with(|counts| {
+            CACHE_BUILDS.with(|counts| {
                 let mut value = counts.get();
-                value.object_stream += 1;
-                value.object_stream_bytes += stream.content.len();
+                value.object_stream_views += 1;
                 counts.set(value);
             });
-            self.stream_cache = Some(OwnedBox::new(Stream::new(stream, self.doc)));
+            self.stream_cache = Some(OwnedBox::new(Stream::new(value, self.doc)));
         }
         self.stream_cache.as_ref().map(OwnedBox::as_ptr)
     }
@@ -357,20 +393,26 @@ impl Dict {
 }
 
 impl Stream {
-    fn new(stream: LoStream, doc: *mut PDFDoc) -> Self {
+    fn new(value: Rc<LoObject>, doc: *mut PDFDoc) -> Self {
+        debug_assert!(matches!(&*value, LoObject::Stream(_)));
         Self {
-            stream,
+            value,
             doc,
             pos: 0,
             dict_cache: None,
         }
     }
 
+    fn stream(&self) -> &LoStream {
+        // Construction is private and accepts only stream-valued owners.
+        self.value.as_stream().unwrap()
+    }
+
     fn dict(&mut self) -> *mut Dict {
         if self.dict_cache.is_none() {
-            let dict = self.stream.dict.clone();
+            let dict = self.stream().dict.clone();
             #[cfg(test)]
-            CACHE_CLONES.with(|counts| {
+            CACHE_BUILDS.with(|counts| {
                 let mut value = counts.get();
                 value.stream_dict += 1;
                 counts.set(value);
@@ -483,7 +525,7 @@ fn array_get(object: &Object, index: c_int, deref: bool) -> LoObject {
     if index < 0 {
         return LoObject::Null;
     }
-    let LoObject::Array(array) = &object.value else {
+    let LoObject::Array(array) = &*object.value else {
         return LoObject::Null;
     };
     let Some(value) = array.get(index as usize) else {
@@ -601,11 +643,14 @@ fn int_from_object(object: Option<LoObject>, default: c_int) -> c_int {
 fn build_pages(doc_ptr: *mut PDFDoc, doc: &LoDocument) -> Result<Vec<Box<Page>>, PageBuildError> {
     let mut pages = Vec::new();
     for (_, id) in doc.get_pages() {
-        let page_obj = doc.objects.get(&id).cloned().unwrap_or(LoObject::Null);
-        let page_dict = deref_object_from_doc(doc, &page_obj)
-            .as_dict()
-            .cloned()
-            .unwrap_or_default();
+        let page_dict = match doc
+            .objects
+            .get(&id)
+            .map(|value| deref_object_from_doc(doc, value))
+        {
+            Some(LoObject::Dictionary(dict)) => dict,
+            _ => LoDictionary::new(),
+        };
         let media_box = rect_from_object(
             lookup_inherited(doc, &page_dict, b"MediaBox")?
                 .map(|value| deref_object_from_doc(doc, &value)),
@@ -644,7 +689,6 @@ fn build_pages(doc_ptr: *mut PDFDoc, doc: &LoDocument) -> Result<Vec<Box<Page>>,
         pages.push(Box::new(Page {
             doc: doc_ptr,
             id,
-            dict: page_dict.clone(),
             media_box,
             crop_box,
             bleed_box,
@@ -653,6 +697,7 @@ fn build_pages(doc_ptr: *mut PDFDoc, doc: &LoDocument) -> Result<Vec<Box<Page>>,
             rotate,
             resources: lookup_inherited_dict(doc, &page_dict, b"Resources")?,
             group: lookup_direct_dict(doc, &page_dict, b"Group"),
+            dict: page_dict,
             resources_cache: None,
             group_cache: None,
         }));
@@ -710,7 +755,7 @@ pub unsafe fn xpdf_object_type_name(obj: *mut Object) -> *const c_char {
     let Some(obj) = (unsafe { object_mut(obj) }) else {
         return PDF_STRING_NULL.as_ptr().cast();
     };
-    match obj.value {
+    match &*obj.value {
         LoObject::Boolean(_) => PDF_STRING_BOOLEAN.as_ptr().cast(),
         LoObject::Integer(_) => PDF_STRING_INTEGER.as_ptr().cast(),
         LoObject::Real(_) => PDF_STRING_REAL.as_ptr().cast(),
@@ -725,63 +770,66 @@ pub unsafe fn xpdf_object_type_name(obj: *mut Object) -> *const c_char {
 }
 
 pub unsafe fn xpdf_object_is_bool(obj: *mut Object) -> c_int {
-    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(obj.value, LoObject::Boolean(_))) as c_int
+    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(&*obj.value, LoObject::Boolean(_)))
+        as c_int
 }
 
 pub unsafe fn xpdf_object_is_int(obj: *mut Object) -> c_int {
-    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(obj.value, LoObject::Integer(_))) as c_int
+    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(&*obj.value, LoObject::Integer(_)))
+        as c_int
 }
 
 pub unsafe fn xpdf_object_is_real(obj: *mut Object) -> c_int {
-    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(obj.value, LoObject::Real(_))) as c_int
+    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(&*obj.value, LoObject::Real(_))) as c_int
 }
 
 pub unsafe fn xpdf_object_is_num(obj: *mut Object) -> c_int {
     unsafe { object_mut(obj) }
-        .is_some_and(|obj| matches!(obj.value, LoObject::Integer(_) | LoObject::Real(_)))
+        .is_some_and(|obj| matches!(&*obj.value, LoObject::Integer(_) | LoObject::Real(_)))
         as c_int
 }
 
 pub unsafe fn xpdf_object_is_string(obj: *mut Object) -> c_int {
-    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(obj.value, LoObject::String(_, _)))
+    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(&*obj.value, LoObject::String(_, _)))
         as c_int
 }
 
 pub unsafe fn xpdf_object_is_name(obj: *mut Object) -> c_int {
-    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(obj.value, LoObject::Name(_))) as c_int
+    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(&*obj.value, LoObject::Name(_))) as c_int
 }
 
 pub unsafe fn xpdf_object_is_null(obj: *mut Object) -> c_int {
-    unsafe { object_mut(obj) }.is_none_or(|obj| matches!(obj.value, LoObject::Null)) as c_int
+    unsafe { object_mut(obj) }.is_none_or(|obj| matches!(&*obj.value, LoObject::Null)) as c_int
 }
 
 pub unsafe fn xpdf_object_is_array(obj: *mut Object) -> c_int {
-    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(obj.value, LoObject::Array(_))) as c_int
+    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(&*obj.value, LoObject::Array(_))) as c_int
 }
 
 pub unsafe fn xpdf_object_is_dict(obj: *mut Object) -> c_int {
-    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(obj.value, LoObject::Dictionary(_)))
+    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(&*obj.value, LoObject::Dictionary(_)))
         as c_int
 }
 
 pub unsafe fn xpdf_object_is_stream(obj: *mut Object) -> c_int {
-    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(obj.value, LoObject::Stream(_))) as c_int
+    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(&*obj.value, LoObject::Stream(_)))
+        as c_int
 }
 
 pub unsafe fn xpdf_object_is_ref(obj: *mut Object) -> c_int {
-    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(obj.value, LoObject::Reference(_)))
+    unsafe { object_mut(obj) }.is_some_and(|obj| matches!(&*obj.value, LoObject::Reference(_)))
         as c_int
 }
 
 pub unsafe fn xpdf_object_get_bool(obj: *mut Object) -> c_int {
-    match unsafe { object_mut(obj) }.map(|obj| &obj.value) {
+    match unsafe { object_mut(obj) }.map(|obj| &*obj.value) {
         Some(LoObject::Boolean(value)) => *value as c_int,
         _ => 0,
     }
 }
 
 pub unsafe fn xpdf_object_get_int(obj: *mut Object) -> c_int {
-    match unsafe { object_mut(obj) }.map(|obj| &obj.value) {
+    match unsafe { object_mut(obj) }.map(|obj| &*obj.value) {
         Some(LoObject::Integer(value)) => *value as c_int,
         Some(LoObject::Real(value)) => *value as c_int,
         _ => 0,
@@ -789,7 +837,7 @@ pub unsafe fn xpdf_object_get_int(obj: *mut Object) -> c_int {
 }
 
 pub unsafe fn xpdf_object_get_real(obj: *mut Object) -> c_double {
-    match unsafe { object_mut(obj) }.map(|obj| &obj.value) {
+    match unsafe { object_mut(obj) }.map(|obj| &*obj.value) {
         Some(LoObject::Real(value)) => *value as c_double,
         Some(LoObject::Integer(value)) => *value as c_double,
         _ => 0.0,
@@ -804,7 +852,7 @@ pub unsafe fn xpdf_object_get_string(obj: *mut Object) -> *mut GString {
     let Some(obj) = (unsafe { object_mut(obj) }) else {
         return ptr::null_mut();
     };
-    let LoObject::String(bytes, _) = &obj.value else {
+    let LoObject::String(bytes, _) = &*obj.value else {
         return ptr::null_mut();
     };
     obj.string_cache = Some(OwnedBox::new(GString::new(bytes.clone())));
@@ -818,7 +866,7 @@ pub unsafe fn xpdf_object_get_name(obj: *mut Object) -> *mut c_char {
     let Some(obj) = (unsafe { object_mut(obj) }) else {
         return ptr::null_mut();
     };
-    let LoObject::Name(bytes) = &obj.value else {
+    let LoObject::Name(bytes) = &*obj.value else {
         return ptr::null_mut();
     };
     obj.name_cache = cstring_from_bytes(bytes);
@@ -838,7 +886,7 @@ pub unsafe fn xpdf_object_get_stream(obj: *mut Object) -> *mut Stream {
 }
 
 pub unsafe fn xpdf_object_get_ref(obj: *mut Object) -> Ref {
-    match unsafe { object_mut(obj) }.map(|obj| &obj.value) {
+    match unsafe { object_mut(obj) }.map(|obj| &*obj.value) {
         Some(LoObject::Reference(id)) => ref_from_id(*id),
         _ => Ref { num: 0, gen: 0 },
     }
@@ -854,8 +902,12 @@ pub unsafe fn xpdf_object_fetch(
         .or_else(|| unsafe { object_mut(obj) }.map(|obj| obj.doc))
         .unwrap_or(ptr::null_mut());
     let value = unsafe { object_mut(obj) }
-        .map(|obj| deref_object(doc, &obj.value))
-        .unwrap_or(LoObject::Null);
+        .map(|obj| match &*obj.value {
+            LoObject::Reference(_) => ObjectValue::Owned(deref_object(doc, &obj.value)),
+            LoObject::Stream(_) => ObjectValue::Shared(obj.value.share()),
+            _ => obj.value.clone(),
+        })
+        .unwrap_or_else(|| LoObject::Null.into());
     if let Some(out) = unsafe { object_mut(out) } {
         out.reset(value, doc);
         out as *mut Object
@@ -865,7 +917,7 @@ pub unsafe fn xpdf_object_fetch(
 }
 
 pub unsafe fn xpdf_object_array_get_length(obj: *mut Object) -> c_int {
-    match unsafe { object_mut(obj) }.map(|obj| &obj.value) {
+    match unsafe { object_mut(obj) }.map(|obj| &*obj.value) {
         Some(LoObject::Array(array)) => array.len() as c_int,
         _ => 0,
     }
@@ -1081,7 +1133,7 @@ pub unsafe fn xpdf_stream_get_char(stream: *mut Stream) -> c_int {
     let Some(stream) = (unsafe { stream_mut(stream) }) else {
         return libc::EOF;
     };
-    let Some(byte) = stream.stream.content.get(stream.pos).copied() else {
+    let Some(byte) = stream.stream().content.get(stream.pos).copied() else {
         return libc::EOF;
     };
     stream.pos += 1;
@@ -1097,9 +1149,9 @@ pub unsafe fn xpdf_stream_get_remaining_data(stream: *mut Stream, len: *mut size
         }
         return ptr::null();
     };
-    let start = stream.pos.min(stream.stream.content.len());
-    let bytes = &stream.stream.content[start..];
-    stream.pos = stream.stream.content.len();
+    let start = stream.pos.min(stream.stream().content.len());
+    stream.pos = stream.stream().content.len();
+    let bytes = &stream.stream().content[start..];
     if !len.is_null() {
         unsafe {
             *len = bytes.len();
@@ -1364,11 +1416,11 @@ pub unsafe fn xpdf_page_group(page: *mut Page) -> *mut Dict {
         return ptr::null_mut();
     };
     if page.group_cache.is_none() {
-        let Some(group) = page.group.clone() else {
+        let Some(group) = page.group.take() else {
             return ptr::null_mut();
         };
         #[cfg(test)]
-        CACHE_CLONES.with(|counts| {
+        CACHE_BUILDS.with(|counts| {
             let mut value = counts.get();
             value.page_group += 1;
             counts.set(value);
@@ -1386,11 +1438,11 @@ pub unsafe fn xpdf_page_resource_dict(page: *mut Page) -> *mut Dict {
         return ptr::null_mut();
     };
     if page.resources_cache.is_none() {
-        let Some(resources) = page.resources.clone() else {
+        let Some(resources) = page.resources.take() else {
             return ptr::null_mut();
         };
         #[cfg(test)]
-        CACHE_CLONES.with(|counts| {
+        CACHE_BUILDS.with(|counts| {
             let mut value = counts.get();
             value.page_resources += 1;
             counts.set(value);
@@ -1605,12 +1657,12 @@ mod tests {
         assert!(!has_scope());
     }
 
-    fn reset_clone_counts() {
-        CACHE_CLONES.with(|counts| counts.set(CacheCloneCounts::default()));
+    fn reset_cache_build_counts() {
+        CACHE_BUILDS.with(|counts| counts.set(CacheBuildCounts::default()));
     }
 
-    fn clone_counts() -> CacheCloneCounts {
-        CACHE_CLONES.with(std::cell::Cell::get)
+    fn cache_build_counts() -> CacheBuildCounts {
+        CACHE_BUILDS.with(std::cell::Cell::get)
     }
 
     fn test_document(doc: LoDocument) -> Box<PDFDoc> {
@@ -1881,7 +1933,7 @@ mod tests {
 
     #[test]
     fn wide_dictionary_getters_clone_wrapper_source_once() {
-        reset_clone_counts();
+        reset_cache_build_counts();
         let mut dict = LoDictionary::new();
         for index in 0..1024 {
             dict.set(format!("Key{index:04}"), LoObject::Integer(index));
@@ -1916,17 +1968,17 @@ mod tests {
             assert_eq!(unsafe { xpdf_object_dict_get_length(object_ptr) }, 1024);
         }
         assert_eq!(
-            clone_counts(),
-            CacheCloneCounts {
+            cache_build_counts(),
+            CacheBuildCounts {
                 object_dict: 1,
-                ..CacheCloneCounts::default()
+                ..CacheBuildCounts::default()
             }
         );
     }
 
     #[test]
-    fn stream_cache_clones_payload_once_and_preserves_cursor() {
-        reset_clone_counts();
+    fn stream_cache_shares_payload_without_copying_and_preserves_cursor() {
+        reset_cache_build_counts();
         let payload_len = 1024 * 1024;
         let payload = (0..payload_len)
             .map(|index| b'a' + (index % 26) as u8)
@@ -1937,6 +1989,7 @@ mod tests {
             LoObject::Stream(LoStream::new(dict, payload)),
             ptr::null_mut(),
         );
+        let original_data = object.value.as_stream().unwrap().content.as_ptr();
         let object_ptr = &mut object as *mut Object;
         let stream_ptr = unsafe { xpdf_object_get_stream(object_ptr) };
         assert!(!stream_ptr.is_null());
@@ -1971,32 +2024,122 @@ mod tests {
         assert_eq!(unsafe { *tail }, b'c');
         let cached_data = unsafe { stream_ptr.as_ref() }
             .unwrap()
-            .stream
+            .stream()
             .content
             .as_ptr();
-        assert_eq!(tail, unsafe { cached_data.add(2) });
+        assert_eq!(
+            cached_data, original_data,
+            "stream payload must not be copied"
+        );
+        assert_eq!(tail, unsafe { original_data.add(2) });
         assert_eq!(unsafe { xpdf_object_get_stream(object_ptr) }, stream_ptr);
         assert_eq!(unsafe { xpdf_stream_get_char(stream_ptr) }, libc::EOF);
         unsafe { xpdf_stream_reset(stream_ptr) };
         assert_eq!(unsafe { xpdf_stream_get_char(stream_ptr) }, b'a' as c_int);
         assert_eq!(unsafe { *tail }, b'c');
         assert_eq!(
-            clone_counts(),
-            CacheCloneCounts {
+            cache_build_counts(),
+            CacheBuildCounts {
                 object_dict: 1,
-                object_stream: 1,
-                object_stream_bytes: payload_len,
+                object_stream_views: 1,
                 stream_dict: 1,
-                ..CacheCloneCounts::default()
+                ..CacheBuildCounts::default()
             }
         );
     }
 
     #[test]
+    fn fetched_streams_share_bytes_with_independent_cursors_and_release_owners() {
+        for initialize_source_cursor in [false, true] {
+            reset_cache_build_counts();
+            let mut payload = vec![0; 1024 * 1024];
+            for (index, byte) in payload.iter_mut().take(256).enumerate() {
+                *byte = index as u8;
+            }
+            let original_data = payload.as_ptr();
+            let mut source = Object::new(
+                LoObject::Stream(LoStream::new(LoDictionary::new(), payload)),
+                ptr::null_mut(),
+            );
+            if initialize_source_cursor {
+                let cursor = unsafe { xpdf_object_get_stream(&mut source) };
+                assert_eq!(unsafe { xpdf_stream_get_char(cursor) }, 0);
+            }
+            let mut copies = Vec::new();
+            for index in 0..32 {
+                let mut copy = Object::new(LoObject::Null, ptr::null_mut());
+                unsafe { xpdf_object_fetch(&mut source, ptr::null_mut(), &mut copy) };
+                let cursor = unsafe { xpdf_object_get_stream(&mut copy) };
+                assert_eq!(
+                    unsafe { (*cursor).stream().content.as_ptr() },
+                    original_data
+                );
+                for expected in 0..=index {
+                    assert_eq!(unsafe { xpdf_stream_get_char(cursor) }, expected);
+                }
+                copies.push(copy);
+            }
+            let ObjectValue::Shared(value) = &source.value else {
+                panic!("stream fetch must promote the payload to shared ownership");
+            };
+            let weak = Rc::downgrade(value);
+            assert_eq!(
+                cache_build_counts().object_stream_views,
+                32 + usize::from(initialize_source_cursor)
+            );
+            source.reset(LoObject::Null, ptr::null_mut());
+            for (index, copy) in copies.iter_mut().enumerate() {
+                let cursor = unsafe { xpdf_object_get_stream(copy) };
+                assert_eq!(
+                    unsafe { xpdf_stream_get_char(cursor) },
+                    (index + 1) as c_int
+                );
+                assert_eq!(
+                    unsafe { (*cursor).stream().content.as_ptr() },
+                    original_data
+                );
+            }
+            // No document/registry borrow is used to keep the shared data alive.
+            assert!(weak.upgrade().is_some());
+            drop(copies);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn stream_fetch_can_replace_its_source_without_copying() {
+        let payload = b"self fetch".to_vec();
+        let original_data = payload.as_ptr();
+        let mut source = Object::new(
+            LoObject::Stream(LoStream::new(LoDictionary::new(), payload)),
+            ptr::null_mut(),
+        );
+        let source_ptr = &mut source as *mut Object;
+        unsafe { xpdf_object_fetch(source_ptr, ptr::null_mut(), source_ptr) };
+        let cursor = unsafe { xpdf_object_get_stream(source_ptr) };
+        assert_eq!(
+            unsafe { (*cursor).stream().content.as_ptr() },
+            original_data
+        );
+        assert_eq!(unsafe { xpdf_stream_get_char(cursor) }, b's' as c_int);
+        assert_eq!(unsafe { xpdf_object_is_stream(source_ptr) }, 1);
+        assert_eq!(
+            unsafe { CStr::from_ptr(xpdf_object_type_name(source_ptr)) }.to_bytes(),
+            b"stream"
+        );
+    }
+
+    #[test]
     fn page_dictionary_caches_keep_handles_and_keys_stable() {
-        reset_clone_counts();
+        reset_cache_build_counts();
         let mut nested = LoDictionary::new();
         nested.set("Font", LoObject::Reference((17, 3)));
+        let resource_bytes = vec![0x55; 1024 * 1024];
+        let original_resource_data = resource_bytes.as_ptr();
+        nested.set(
+            "Payload",
+            LoObject::String(resource_bytes, lopdf::StringFormat::Literal),
+        );
         let mut resources = LoDictionary::new();
         resources.set("Nested", LoObject::Dictionary(nested));
         let mut group = LoDictionary::new();
@@ -2007,6 +2150,22 @@ mod tests {
         let group_ptr = unsafe { xpdf_page_group(page_ptr) };
         assert!(!resources_ptr.is_null());
         assert!(!group_ptr.is_null());
+        assert!(page.resources.is_none());
+        assert!(page.group.is_none());
+        let moved_resource_data = unsafe { &(*resources_ptr).dict }
+            .get(b"Nested")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Payload")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        assert_eq!(
+            moved_resource_data, original_resource_data,
+            "page resources must move without copying"
+        );
         let resources_key = unsafe { xpdf_dict_get_key(resources_ptr, 0) };
         let group_key = unsafe { xpdf_dict_get_key(group_ptr, 0) };
         for _ in 0..32 {
@@ -2038,18 +2197,18 @@ mod tests {
         unsafe { xpdf_dict_get_val_nf(group_ptr, 0, &mut out) };
         assert_eq!(out.value.as_name().unwrap(), b"Transparency");
         assert_eq!(
-            clone_counts(),
-            CacheCloneCounts {
+            cache_build_counts(),
+            CacheBuildCounts {
                 page_group: 1,
                 page_resources: 1,
-                ..CacheCloneCounts::default()
+                ..CacheBuildCounts::default()
             }
         );
     }
 
     #[test]
     fn cached_dictionary_getters_preserve_references_and_owned_outputs() {
-        reset_clone_counts();
+        reset_cache_build_counts();
         let mut doc = LoDocument::new();
         doc.objects.insert((17, 3), LoObject::Integer(41));
         let mut doc = test_document(doc);
@@ -2080,7 +2239,10 @@ mod tests {
 
         unsafe { xpdf_object_init_dict_from_dict(out_ptr, ptr::null_mut(), dict_ptr) };
         assert_eq!(out.doc, doc_ptr);
-        out.value.as_dict_mut().unwrap().set("OwnedOutput", true);
+        let ObjectValue::Owned(value) = &mut out.value else {
+            panic!("dictionary copies must remain independently owned");
+        };
+        value.as_dict_mut().unwrap().set("OwnedOutput", true);
         assert_eq!(unsafe { xpdf_object_dict_get_length(out_ptr) }, 3);
         assert_eq!(unsafe { xpdf_dict_get_length(dict_ptr) }, 2);
         unsafe { xpdf_object_free_contents(out_ptr) };
@@ -2088,17 +2250,17 @@ mod tests {
         assert_eq!(unsafe { xpdf_object_get_dict(object_ptr) }, dict_ptr);
         assert_eq!(unsafe { xpdf_dict_get_length(dict_ptr) }, 2);
         assert_eq!(
-            clone_counts(),
-            CacheCloneCounts {
+            cache_build_counts(),
+            CacheBuildCounts {
                 object_dict: 2,
-                ..CacheCloneCounts::default()
+                ..CacheBuildCounts::default()
             }
         );
     }
 
     #[test]
     fn object_reset_and_free_contents_invalidate_caches() {
-        reset_clone_counts();
+        reset_cache_build_counts();
         let mut first_doc = test_document(LoDocument::new());
         let first_doc_ptr = first_doc.as_mut() as *mut PDFDoc;
         let mut second_doc = test_document(LoDocument::new());
@@ -2110,12 +2272,18 @@ mod tests {
         let object_ptr = &mut object as *mut Object;
         for (content, doc_ptr) in [(b"ab", first_doc_ptr), (b"cd", second_doc_ptr)] {
             if doc_ptr == second_doc_ptr {
-                object.reset(
-                    LoObject::Stream(LoStream::new(LoDictionary::new(), content.to_vec())),
-                    doc_ptr,
-                );
-                assert!(object.dict_cache.is_none());
-                assert!(object.stream_cache.is_none());
+                // Keep using the published raw owner handle; a fresh direct
+                // mutable borrow of `object` would invalidate that handle.
+                unsafe {
+                    (*object_ptr).reset(
+                        LoObject::Stream(LoStream::new(LoDictionary::new(), content.to_vec())),
+                        doc_ptr,
+                    );
+                }
+                unsafe {
+                    assert!((*object_ptr).dict_cache.is_none());
+                    assert!((*object_ptr).stream_cache.is_none());
+                }
             }
             let dict_ptr = unsafe { xpdf_object_get_dict(object_ptr) };
             let stream_ptr = unsafe { xpdf_object_get_stream(object_ptr) };
@@ -2135,36 +2303,37 @@ mod tests {
         }
         // Cached handles must not be inspected after their owning object is reset.
         unsafe { xpdf_object_free_contents(object_ptr) };
-        assert!(object.dict_cache.is_none());
-        assert!(object.stream_cache.is_none());
-        assert!(object.string_cache.is_none());
-        assert_eq!(object.name_cache.as_bytes(), b"");
-        assert_eq!(object.doc, second_doc_ptr);
+        unsafe {
+            assert!((*object_ptr).dict_cache.is_none());
+            assert!((*object_ptr).stream_cache.is_none());
+            assert!((*object_ptr).string_cache.is_none());
+            assert_eq!((*object_ptr).name_cache.as_bytes(), b"");
+            assert_eq!((*object_ptr).doc, second_doc_ptr);
+        }
         assert!(unsafe { xpdf_object_get_dict(object_ptr) }.is_null());
         assert!(unsafe { xpdf_object_get_stream(object_ptr) }.is_null());
 
         let mut dict = LoDictionary::new();
         dict.set("New", 99);
-        object.reset(LoObject::Dictionary(dict), ptr::null_mut());
+        unsafe { (*object_ptr).reset(LoObject::Dictionary(dict), ptr::null_mut()) };
         let dict_ptr = unsafe { xpdf_object_get_dict(object_ptr) };
         let mut out = Object::new(LoObject::Null, ptr::null_mut());
         unsafe { xpdf_dict_lookup(dict_ptr, c"New".as_ptr(), &mut out) };
         assert_eq!(unsafe { xpdf_object_get_int(&mut out) }, 99);
         assert_eq!(
-            clone_counts(),
-            CacheCloneCounts {
+            cache_build_counts(),
+            CacheBuildCounts {
                 object_dict: 3,
-                object_stream: 2,
-                object_stream_bytes: 4,
+                object_stream_views: 2,
                 stream_dict: 2,
-                ..CacheCloneCounts::default()
+                ..CacheBuildCounts::default()
             }
         );
     }
 
     #[test]
     fn absent_and_wrong_type_getters_do_not_clone() {
-        reset_clone_counts();
+        reset_cache_build_counts();
         for value in [
             LoObject::Null,
             LoObject::Integer(1),
@@ -2188,29 +2357,29 @@ mod tests {
             assert!(unsafe { xpdf_object_get_dict(ptr::null_mut()) }.is_null());
             assert!(unsafe { xpdf_object_get_stream(ptr::null_mut()) }.is_null());
         }
-        assert_eq!(clone_counts(), CacheCloneCounts::default());
+        assert_eq!(cache_build_counts(), CacheBuildCounts::default());
     }
 
     #[test]
-    fn cache_clone_counters_are_thread_local() {
-        reset_clone_counts();
+    fn cache_build_counters_are_thread_local() {
+        reset_cache_build_counts();
         let counts = std::thread::spawn(|| {
-            reset_clone_counts();
+            reset_cache_build_counts();
             let mut object =
                 Object::new(LoObject::Dictionary(LoDictionary::new()), ptr::null_mut());
             assert!(!unsafe { xpdf_object_get_dict(&mut object) }.is_null());
-            clone_counts()
+            cache_build_counts()
         })
         .join()
         .unwrap();
         assert_eq!(counts.object_dict, 1);
-        assert_eq!(clone_counts(), CacheCloneCounts::default());
+        assert_eq!(cache_build_counts(), CacheBuildCounts::default());
     }
 
     #[test]
     fn stream_remaining_data_returns_tail_and_advances_to_eof() {
         let lo_stream = LoStream::new(LoDictionary::new(), b"abcd".to_vec());
-        let mut stream = Stream::new(lo_stream, ptr::null_mut());
+        let mut stream = Stream::new(Rc::new(LoObject::Stream(lo_stream)), ptr::null_mut());
         let stream_ptr = &mut stream as *mut Stream;
 
         assert_eq!(unsafe { xpdf_stream_get_char(stream_ptr) }, b'a' as c_int);

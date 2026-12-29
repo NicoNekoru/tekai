@@ -1,5 +1,7 @@
+use super::unique_temp_dir;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tekai::compiler::{
     BibMode, BuildOptions, DraftPrepass, Engine, Runner, build, build_dependency_paths,
@@ -30,7 +32,6 @@ fn direct_runner_honors_custom_job_name_for_outputs_and_aux_tools() {
     }
 
     let root = unique_temp_dir("tekai-jobname-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let refs = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -77,7 +78,6 @@ fn default_job_name_preserves_dotted_root_stem() {
     }
 
     let root = unique_temp_dir("tekai-dotted-jobname-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("paper.v1.tex");
     let out_dir = root.join("out");
     fs::write(
@@ -110,7 +110,6 @@ Dotted default job name: \jobname.
 fn custom_job_name_must_be_a_single_filename_component() {
     let _test_guard = super::lock();
     let root = unique_temp_dir("tekai-jobname-invalid-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, "\\documentclass{article}\n").expect("failed to write test document");
@@ -158,17 +157,4 @@ fn command_available(program: &str) -> bool {
             std::env::split_paths(&paths).any(|directory| directory.join(program).is_file())
         })
         .unwrap_or(false)
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

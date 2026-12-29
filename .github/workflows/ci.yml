@@ -146,9 +146,18 @@ jobs:
       - name: Verify native shared-tree lookup without installed TeX
         run: cargo test --locked --timings --test cli_texmf -- --test-threads=1 --skip real_tex_installation_agrees_on_shared_paths_and_compiles_ctan_package 2>&1 | tee "$CI_REPORT_DIR/bundled-lookup-tests.log"
 
+      - name: Install prebuilt PDF tools on Intel
+        if: runner.arch == 'X64'
+        timeout-minutes: 10
+        run: bash tools/ci_intel_pdf_tools.sh --with-ghostscript
+
       - name: Install TeX
         run: |
-          brew install ghostscript poppler
+          if [[ "$RUNNER_ARCH" != X64 ]]; then
+            brew install ghostscript poppler
+          fi
+          gs --version
+          pdftotext -v
           brew install --cask basictex
           echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
 

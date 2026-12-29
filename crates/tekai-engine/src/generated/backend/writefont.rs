@@ -1302,7 +1302,7 @@ unsafe fn write_fontdescriptor(mut fd: *mut fd_entry) {
     }
     pdfenddict();
 }
-unsafe fn write_fontdescriptors() {
+unsafe fn for_each_fontdescriptor(visit: unsafe fn(*mut fd_entry)) {
     let __tekai_state_generated_backend_writefont: *mut crate::generated::backend::writefont::State = unsafe { crate::generated::backend::writefont::state() };
 
     let mut fd: *mut fd_entry = ::core::ptr::null_mut::<fd_entry>();
@@ -1328,7 +1328,7 @@ unsafe fn write_fontdescriptors() {
         (*__tekai_state_generated_backend_writefont).fd_tree,
     ) as *mut fd_entry;
     while !fd.is_null() {
-        write_fontdescriptor(fd);
+        visit(fd);
         fd = avl_t_next(&raw mut t) as *mut fd_entry;
     }
 }
@@ -1545,9 +1545,12 @@ unsafe fn write_fontdictionaries() {
     }
 }
 pub unsafe fn writefontstuff() {
-    write_fontdescriptors();
+    for_each_fontdescriptor(write_fontdescriptor);
     write_fontencodings();
     write_fontdictionaries();
+    // A descriptor can serve multiple dictionaries. Release its built-in
+    // encoding once all of their ToUnicode streams have been written.
+    for_each_fontdescriptor(super::writet1::release_builtin_encoding);
 }
 unsafe fn create_fontdictionary(
     mut fm: *mut fm_entry,

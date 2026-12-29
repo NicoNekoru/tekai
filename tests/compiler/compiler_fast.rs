@@ -1,5 +1,7 @@
+use super::unique_temp_dir;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tekai::compiler::{BibMode, BuildOptions, DraftPrepass, Engine, Runner, build};
 
@@ -119,7 +121,6 @@ fn fast_preview_uses_demo_graphics_even_when_document_requests_final_graphicx() 
     }
 
     let root = unique_temp_dir("tekai-fast-graphicx-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, FINAL_GRAPHICX_MISSING_IMAGE_DOC).expect("failed to write test document");
@@ -144,7 +145,6 @@ fn fast_preview_precompile_preamble_rebuilds_format_after_body_edit() {
     let _environment = super::compiler_cache::bundled_environment();
 
     let root = unique_temp_dir("tekai-fast-precompile-preamble-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(
@@ -197,7 +197,6 @@ fn fast_preview_precompile_preamble_falls_back_for_predocument_inputs() {
     }
 
     let root = unique_temp_dir("tekai-fast-unsafe-precompile-preamble-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let abstract_file = root.join("abstract.tex");
     let out_dir = root.join("out");
@@ -229,7 +228,6 @@ fn full_build_precompile_preamble_rebuilds_format_after_body_edit() {
     let _environment = super::compiler_cache::bundled_environment();
 
     let root = unique_temp_dir("tekai-full-precompile-preamble-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(
@@ -276,7 +274,6 @@ fn full_build_does_not_opportunistically_build_preamble_format_without_draft_pre
     }
 
     let root = unique_temp_dir("tekai-no-draft-opportunistic-preamble-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(
@@ -304,7 +301,6 @@ fn fast_preview_replaces_svg_includes_without_image_lookup() {
     }
 
     let root = unique_temp_dir("tekai-fast-svg-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, SVG_MISSING_IMAGE_DOC).expect("failed to write test document");
@@ -333,7 +329,6 @@ fn fast_preview_replaces_pdfpages_includes_without_pdf_lookup() {
     }
 
     let root = unique_temp_dir("tekai-fast-pdfpages-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, PDFPAGES_MISSING_DOC).expect("failed to write pdfpages document");
@@ -363,7 +358,6 @@ fn fast_preview_uses_minted_placeholder_without_highlighting_cache() {
     }
 
     let root = unique_temp_dir("tekai-fast-minted-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, MINTED_DOC).expect("failed to write minted document");
@@ -394,7 +388,6 @@ fn fast_preview_replaces_inputminted_without_source_lookup() {
     }
 
     let root = unique_temp_dir("tekai-fast-inputminted-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, INPUTMINTED_MISSING_DOC).expect("failed to write inputminted document");
@@ -425,7 +418,6 @@ fn fast_preview_replaces_animategraphics_without_frame_lookup() {
     }
 
     let root = unique_temp_dir("tekai-fast-animate-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, ANIMATE_MISSING_DOC).expect("failed to write animate document");
@@ -455,7 +447,6 @@ fn fast_preview_replaces_includestandalone_without_subdocument_lookup() {
     }
 
     let root = unique_temp_dir("tekai-fast-standalone-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, STANDALONE_MISSING_DOC).expect("failed to write standalone document");
@@ -485,7 +476,6 @@ fn fast_preview_replaces_includemedia_without_media_lookup() {
     }
 
     let root = unique_temp_dir("tekai-fast-media9-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, MEDIA9_MISSING_DOC).expect("failed to write media9 document");
@@ -515,7 +505,6 @@ fn fast_preview_replaces_attachfile2_without_attachment_lookup() {
     }
 
     let root = unique_temp_dir("tekai-fast-attachfile2-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, ATTACHFILE2_MISSING_DOC).expect("failed to write attachfile2 document");
@@ -546,7 +535,6 @@ fn fast_preview_replaces_attachfile_without_attachment_lookup() {
     }
 
     let root = unique_temp_dir("tekai-fast-attachfile-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, ATTACHFILE_MISSING_DOC).expect("failed to write attachfile document");
@@ -580,7 +568,6 @@ fn fast_preview_disables_tikz_externalization_without_shell_escape() {
     }
 
     let root = unique_temp_dir("tekai-fast-tikz-external-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, TIKZ_EXTERNAL_DOC).expect("failed to write TikZ document");
@@ -617,7 +604,6 @@ fn draft_prepass_precompile_preamble_builds_format_for_final_pass() {
     }
 
     let root = unique_temp_dir("tekai-draft-precompile-preamble-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let bibliography = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -667,7 +653,6 @@ fn draft_prepass_opportunistically_builds_safe_preamble_format_for_final_pass() 
     }
 
     let root = unique_temp_dir("tekai-draft-opportunistic-preamble-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let bibliography = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -737,17 +722,4 @@ fn tex_file_available(name: &str) -> bool {
         .arg(name)
         .status()
         .is_ok_and(|status| status.success())
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

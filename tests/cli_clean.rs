@@ -1,3 +1,6 @@
+mod common;
+
+use common::unique_temp_dir;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -72,7 +75,6 @@ fn clean_dry_run_report_json_does_not_remove_output_directory() {
 #[test]
 fn clean_refuses_current_directory() {
     let root = unique_temp_dir("tekai-cli-clean-current-dir");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
 
     let output = Command::new(env!("CARGO_BIN_EXE_tekai"))
         .current_dir(&root)
@@ -133,7 +135,6 @@ fn clean_waits_for_build_ownership_before_removing_outputs() {
 #[test]
 fn clean_refuses_an_ancestor_alias_back_to_the_current_project() {
     let root = unique_temp_dir("tekai-cli-clean-alias");
-    fs::create_dir_all(&root).unwrap();
     fs::write(root.join("source.tex"), "preserve this input").unwrap();
     std::os::unix::fs::symlink(root.parent().unwrap(), root.join("alias")).unwrap();
     let alias = PathBuf::from("alias").join(root.file_name().unwrap());
@@ -156,17 +157,4 @@ fn assert_success(output: &std::process::Output, label: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

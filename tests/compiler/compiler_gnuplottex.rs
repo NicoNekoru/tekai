@@ -1,6 +1,8 @@
+use super::unique_temp_dir;
+
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 use tekai::compiler::{BibMode, BuildOptions, DraftPrepass, Engine, Runner, build};
@@ -31,7 +33,6 @@ fn direct_runner_builds_and_caches_gnuplottex_outputs() {
         .lock()
         .expect("gnuplottex test lock poisoned");
     let root = unique_temp_dir("tekai-gnuplottex-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let points = root.join("points.dat");
     let out_dir = root.join("out");
@@ -156,19 +157,6 @@ fn tex_file_available(name: &str) -> bool {
         .arg(name)
         .status()
         .is_ok_and(|status| status.success())
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }
 
 #[cfg(unix)]

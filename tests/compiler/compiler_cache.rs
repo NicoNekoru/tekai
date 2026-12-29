@@ -1,7 +1,9 @@
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
+
+use super::unique_temp_dir;
 
 use tekai::compiler::{BibMode, BuildOptions, DraftPrepass, Engine, Runner, build};
 
@@ -17,12 +19,76 @@ See Section~\ref{sec:intro}.
 "#;
 
 #[test]
+fn shared_output_cache_restores_only_the_current_jobs_artifacts() {
+    let _test_guard = super::lock();
+    let _environment = bundled_environment();
+    let root = unique_temp_dir("tekai-shared-output-ownership");
+    let _cache = EnvVarGuard::set("TEKAI_AUX_CACHE", root.join("cache").display().to_string());
+    let out = root.join("out");
+    fs::create_dir_all(out.join("chapters")).unwrap();
+    fs::create_dir_all(root.join("chapters")).unwrap();
+    let a = root.join("a.tex");
+    let b = root.join("b.tex");
+    fs::write(
+        &a,
+        "\\documentclass{article}\n\\begin{document}\n\\include{chapters/a}\n\\end{document}\n",
+    )
+    .unwrap();
+    fs::write(root.join("chapters/a.tex"), "\\section{A}\\label{a}\n").unwrap();
+    fs::write(&b, AUX_DOC).unwrap();
+    build(&options(&b, &out)).unwrap();
+    let old_b = fs::read(out.join("b.aux")).unwrap();
+    // An unrelated file with a cacheable extension must not be captured either.
+    fs::write(out.join("user.aux"), "user original").unwrap();
+    build(&options(&a, &out)).unwrap();
+    let a_pdf = fs::read(out.join("a.pdf")).unwrap();
+    let a_nested = fs::read(out.join("chapters/a.aux")).unwrap();
+
+    fs::write(
+        &b,
+        AUX_DOC.replace("\\section{Intro}", "\\section{Before}\\section{Intro}"),
+    )
+    .unwrap();
+    build(&options(&b, &out)).unwrap();
+    let new_b = fs::read(out.join("b.aux")).unwrap();
+    let new_b_toc = fs::read(out.join("b.toc")).unwrap();
+    assert_ne!(old_b, new_b);
+    fs::write(out.join("user.aux"), "user changed").unwrap();
+    for file in ["a.pdf", "a.aux", "chapters/a.aux"] {
+        fs::remove_file(out.join(file)).unwrap();
+    }
+    let restored = build(&options(&a, &out)).unwrap();
+    assert!(restored.skipped, "{restored:#?}");
+    assert_eq!(fs::read(out.join("a.pdf")).unwrap(), a_pdf);
+    assert_eq!(fs::read(out.join("chapters/a.aux")).unwrap(), a_nested);
+    assert_eq!(fs::read(out.join("b.aux")).unwrap(), new_b);
+    assert_eq!(fs::read(out.join("b.toc")).unwrap(), new_b_toc);
+    assert_eq!(fs::read(out.join("user.aux")).unwrap(), b"user changed");
+
+    // This schema intentionally rejects old entries with unproven ownership.
+    let state = walkdir::WalkDir::new(root.join("cache"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry.file_name() == "state.toml"
+                && fs::read_to_string(entry.path()).unwrap().contains("a.tex")
+        })
+        .unwrap()
+        .into_path();
+    let mut old_state: toml::Value = toml::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+    old_state["version"] = toml::Value::Integer(5);
+    fs::write(&state, toml::to_string(&old_state).unwrap()).unwrap();
+    fs::remove_file(out.join("a.pdf")).unwrap();
+    assert!(!build(&options(&a, &out)).unwrap().skipped);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn generated_output_dir_artifacts_do_not_invalidate_noop_cache() {
     let _test_guard = super::lock();
     let _environment = bundled_environment();
 
     let root = unique_temp_dir("tekai-cache-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, AUX_DOC).expect("failed to write test document");
@@ -79,7 +145,6 @@ fn scheduler_policy_changes_do_not_invalidate_settled_final_cache() {
     let _environment = bundled_environment();
 
     let root = unique_temp_dir("tekai-scheduler-cache-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, AUX_DOC).expect("failed to write test document");
@@ -116,7 +181,6 @@ fn fresh_output_dir_restores_settled_pdf_artifact_from_shared_cache() {
         .lock()
         .expect("aux cache test lock poisoned");
     let root = unique_temp_dir("tekai-shared-artifact-cache-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let _cache_guard =
         EnvVarGuard::set("TEKAI_AUX_CACHE", root.join("cache").display().to_string());
     let main = root.join("main.tex");
@@ -643,19 +707,6 @@ fn options(main: &Path, out_dir: &Path) -> BuildOptions {
         quiet: true,
         print_command: false,
     }
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }
 
 struct EnvVarGuard {

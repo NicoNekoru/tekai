@@ -1,6 +1,8 @@
+use super::unique_temp_dir;
+
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -110,7 +112,6 @@ fn direct_runner_builds_and_caches_eps_conversions() {
 
     let _guard = EPS_TEST_LOCK.lock().expect("EPS test lock poisoned");
     let root = unique_temp_dir("tekai-eps-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let eps = root.join("fig.eps");
     let fixture_eps = root.join("fixture.eps");
@@ -286,7 +287,6 @@ fn direct_runner_honors_declared_graphics_extension_order_for_eps() {
 
     let _guard = EPS_TEST_LOCK.lock().expect("EPS test lock poisoned");
     let root = unique_temp_dir("tekai-declared-extensions-eps-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let eps = root.join("fig.eps");
     let png = root.join("fig.png");
@@ -501,7 +501,6 @@ fn direct_runner_ignores_eps_in_includeonly_excluded_sources() {
 
     let _guard = EPS_TEST_LOCK.lock().expect("EPS test lock poisoned");
     let root = unique_temp_dir("tekai-includeonly-eps-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let active = root.join("active.tex");
     let excluded = root.join("excluded.tex");
@@ -607,19 +606,6 @@ fn command_available(program: &str) -> bool {
             std::env::split_paths(&paths).any(|directory| directory.join(program).is_file())
         })
         .unwrap_or(false)
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }
 
 #[cfg(unix)]

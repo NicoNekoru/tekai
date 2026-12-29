@@ -37,7 +37,10 @@ Default lookup reads personal `TEXMFHOME` and site-wide `TEXMFLOCAL` addition
 trees before the bundle, using their TeX Directory Structure subdirectories.
 On macOS the defaults are `~/Library/texmf` and
 `/usr/local/texlive/texmf-local`. Personal additions are found on disk. Site
-additions require an updated `ls-R` database, as in TeX Live. Set
+additions require an updated `ls-R` database, as in TeX Live. The separate
+per-user [Tekai package store](../docs/usage.md#installing-packages) is
+searched after the bundle. Its contents participate in dependency tracking.
+Set
 `TEKAI_TEXMF_MODE=bundled` for isolated builds with only project files, explicit
 paths, and pinned bundled data. Maintainer format and fidelity tools use this
 setting so local overrides never enter the embedded format.

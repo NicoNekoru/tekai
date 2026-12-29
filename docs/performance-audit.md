@@ -201,6 +201,9 @@ commands, inference assumptions and retained-artifact requirements.
   rebuilds while `make` can reuse up-to-date figures. Build-state schema 45
   invalidates earlier unsafe states. Whole-document caching of this workflow
   requires complete figure-child dependency provenance.
+- Schema 46 also invalidates PDFs from the earlier Type 1 encoding and
+  ToUnicode paths. Preamble schema 3 requires a fresh lookup after the
+  changes to package search and dotted TeX names.
 - Current-pass and whole-build generated observations each have a 4 MiB budget.
   They preserve earlier-pass outputs without enumerating historical output
   trees. Oversized coverage declines publication rather than becoming a hit.
@@ -208,6 +211,16 @@ commands, inference assumptions and retained-artifact requirements.
   Publication is serialized, source aliases remain dependencies and malformed
   owned metadata causes a rebuild. Atomic replacement does not promise
   power-loss durability.
+- Settled-cache schema 6 records only current-job recorder outputs and
+  scheduler-declared sidecars, not every matching file in a shared output
+  directory. Restore checks each path for symlinks below the selected root
+  and replaces files atomically to avoid truncating unrelated hard links.
+  Earlier shared entries are rejected. Artifact copies stream from
+  files; pre-final-PDF snapshots use private on-disk copies with scoped cleanup,
+  rather than retaining and cloning full sidecar payloads. Without a recorder,
+  a pre-PDF snapshot is unavailable and cannot authorize shared publication.
+  This bounds payload-copy memory, not artifact disk usage; abrupt process
+  termination can leave a private snapshot directory behind.
 
 Subprocess ownership forwards CLI cancellation, stops owned descendants and
 reaps direct children. Auxiliary commands share an eight-child ceiling.
@@ -227,9 +240,11 @@ still need separate placement constraints.
 
 ## Remaining limits and performance work
 
-Operation-count evidence is still needed for unrelated settled-cache sidecar
-loading, shared PDF resource copies, expansion-state copies and repeated
-auxiliary-phase recorder reads. Streaming avoids complete recorder copies and
+Further work remains on document-level shared PDF resources, expansion-state
+copies and repeated auxiliary-phase recorder reads. Stream cursor wrappers now
+share immutable payloads, and page resource wrappers take ownership of their
+already-resolved dictionaries. These changes do not eliminate copies while
+resolving resources across distinct PDF objects or pages. Streaming avoids complete recorder copies and
 duplicate retained paths, but does not cap the longest row or every unique
 dependency set.
 

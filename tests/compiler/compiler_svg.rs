@@ -1,6 +1,8 @@
+use super::unique_temp_dir;
+
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -75,7 +77,6 @@ fn direct_runner_builds_and_caches_svg_conversions() {
 
     let _guard = SVG_TEST_LOCK.lock().expect("SVG test lock poisoned");
     let root = unique_temp_dir("tekai-svg-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let svg = root.join("fig.svg");
     let fixture_svg = root.join("fixture.svg");
@@ -146,7 +147,6 @@ fn direct_runner_honors_svgsetup_for_raw_page_exports() {
 
     let _guard = SVG_TEST_LOCK.lock().expect("SVG test lock poisoned");
     let root = unique_temp_dir("tekai-svgsetup-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let svg = root.join("fig.svg");
     let fixture_svg = root.join("fixture.svg");
@@ -214,7 +214,6 @@ fn direct_runner_honors_svgsetup_png_exports() {
 
     let _guard = SVG_TEST_LOCK.lock().expect("SVG test lock poisoned");
     let root = unique_temp_dir("tekai-svgpng-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let svg = root.join("fig.svg");
     let fixture_svg = root.join("fixture.svg");
@@ -294,7 +293,6 @@ fn direct_runner_honors_svgextension_for_source_and_output_suffix() {
 
     let _guard = SVG_TEST_LOCK.lock().expect("SVG test lock poisoned");
     let root = unique_temp_dir("tekai-svgextension-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let svgz = root.join("fig.svgz");
     let fixture_svg = root.join("fixture.svg");
@@ -366,7 +364,6 @@ fn direct_runner_honors_svgsetup_inkscapename() {
 
     let _guard = SVG_TEST_LOCK.lock().expect("SVG test lock poisoned");
     let root = unique_temp_dir("tekai-svgname-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let svg = root.join("fig.svg");
     let fixture_svg = root.join("fixture.svg");
@@ -434,7 +431,6 @@ fn direct_runner_honors_svgsetup_inkscapeexe_command_name() {
 
     let _guard = SVG_TEST_LOCK.lock().expect("SVG test lock poisoned");
     let root = unique_temp_dir("tekai-svgexe-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let svg = root.join("fig.svg");
     let fixture_svg = root.join("fixture.svg");
@@ -575,19 +571,6 @@ fn tex_file_available(name: &str) -> bool {
         .arg(name)
         .status()
         .is_ok_and(|status| status.success())
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }
 
 #[cfg(unix)]

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -441,6 +442,7 @@ struct LintState {
     env_stack: Vec<EnvFrame>,
     indent_level: usize,
     brace_depth: usize,
+    bracket_indent: usize,
     verbatim_env: Option<String>,
 }
 
@@ -781,6 +783,69 @@ fn verbatim_content_lines(source: &str) -> HashSet<usize> {
     lines
 }
 
+// Record only matched spans. An unfinished '[' must not shift every later
+// line. Range deltas keep deeply nested brackets linear in the source size.
+fn bracket_indentation(source: &str) -> Vec<usize> {
+    if !source.contains('[') || !source.contains(']') {
+        return Vec::new();
+    }
+
+    let verbatim = if source.contains(r"\begin{") {
+        verbatim_content_lines(source)
+    } else {
+        HashSet::new()
+    };
+    let mut opens = Vec::new();
+    let mut brace_floors = Vec::new();
+    let mut changes = vec![0_isize];
+    for (index, line) in source.lines().enumerate() {
+        changes.push(0);
+        if !line.contains(['[', ']', '{', '}']) || verbatim.contains(&(index + 1)) {
+            continue;
+        }
+        let masked = mask_inline_verbatim(line);
+        let mut leading = true;
+        let mut escaped = false;
+        for byte in strip_comment(&masked).bytes() {
+            #[cfg(test)]
+            record_scan_steps(1);
+            if !escaped {
+                match byte {
+                    // A bracket inside a braced group can only match another
+                    // bracket in the same group.
+                    b'{' => brace_floors.push(opens.len()),
+                    b'}' => {
+                        if let Some(floor) = brace_floors.pop() {
+                            opens.truncate(floor);
+                        }
+                    }
+                    b'[' => opens.push(index),
+                    b']' if opens.len() > brace_floors.last().copied().unwrap_or(0) => {
+                        let open = opens.pop().expect("at least one open bracket");
+                        if open < index {
+                            changes[open + 1] += 1;
+                            // Content before ']' still belongs to the body.
+                            changes[index + usize::from(!leading)] -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            leading &= byte.is_ascii_whitespace() || matches!(byte, b']' | b'}');
+            escaped = byte == b'\\' && !escaped;
+        }
+    }
+
+    let mut depth = 0_usize;
+    changes
+        .into_iter()
+        .map(|change| {
+            depth = depth.saturating_add_signed(change);
+            depth
+        })
+        .collect()
+}
+
 pub fn lint_source(path: &Path, source: &str, config: &LintConfig) -> Vec<Diagnostic> {
     let suppressions = lint_suppressions(source);
     let ignored: HashSet<&str> = config
@@ -796,7 +861,13 @@ pub fn lint_source(path: &Path, source: &str, config: &LintConfig) -> Vec<Diagno
         env_stack: Vec::new(),
         indent_level: 0,
         brace_depth: 0,
+        bracket_indent: 0,
         verbatim_env: None,
+    };
+    let bracket_indents = if config.indent_environments {
+        bracket_indentation(source)
+    } else {
+        Vec::new()
     };
     let mut previous_line_is_prose = false;
 
@@ -805,6 +876,7 @@ pub fn lint_source(path: &Path, source: &str, config: &LintConfig) -> Vec<Diagno
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let masked = mask_inline_verbatim(line);
         let uncommented = strip_comment(&masked);
+        state.bracket_indent = bracket_indents.get(index).copied().unwrap_or(0);
         let line_is_prose = state.verbatim_env.is_none()
             && state.math_mode.is_none()
             && state.brace_depth == 0
@@ -1011,6 +1083,9 @@ fn lint_suppressions(source: &str) -> LintSuppressions {
     for (index, raw_line) in source.lines().enumerate() {
         let line_no = index + 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if !line.contains('%') {
+            continue;
+        }
         let masked = mask_inline_verbatim(line);
         let Some(comment) = tex_comment_text(&masked) else {
             continue;
@@ -1859,8 +1934,9 @@ fn lint_environments_and_indent(
     }
     if config.indent_environments {
         let prefix_closes = leading_closing_indent_events(&events, ignored);
-        let base_level =
-            state.indent_level.saturating_sub(prefix_closes) + display_math_indent.unwrap_or(0);
+        let base_level = state.indent_level.saturating_sub(prefix_closes)
+            + state.bracket_indent
+            + display_math_indent.unwrap_or(0);
         let actual_end = leading_indentation_end(line.source);
         let actual = &line.source[..actual_end];
         let width = config.indent_size.max(1);
@@ -1871,7 +1947,7 @@ fn lint_environments_and_indent(
         // with their opener, and environment/display-math indentation still applies.
         let closing_braces = trimmed
             .chars()
-            .take_while(|ch| *ch == '}' || ch.is_whitespace())
+            .take_while(|&ch| matches!(ch, '}' | ']') || ch.is_whitespace())
             .filter(|ch| *ch == '}')
             .count();
         let continuation_depth = state.brace_depth.saturating_sub(closing_braces);
@@ -1885,7 +1961,7 @@ fn lint_environments_and_indent(
                     actual_width,
                     "spaces",
                     format!(
-                        "Indent nested environments by {} spaces per level. Braced continuations allow up to one extra level per open brace.",
+                        "Indent nested environments and multiline brackets by {} spaces per level. Braced continuations allow up to one extra level per open brace.",
                         config.indent_size
                     ),
                 ),
@@ -1893,7 +1969,7 @@ fn lint_environments_and_indent(
                     expected_level,
                     actual_width / width,
                     "tabs",
-                    "Indent nested environments with one tab per level. Braced continuations allow up to one extra level per open brace.".to_string(),
+                    "Indent nested environments and multiline brackets with one tab per level. Braced continuations allow up to one extra level per open brace.".to_string(),
                 ),
             };
             diagnostics.push(Diagnostic::warning(
@@ -2077,7 +2153,12 @@ fn line_starts_with_display_dollar(line: &str) -> bool {
     trimmed.starts_with("$$")
 }
 
-fn mask_inline_verbatim(line: &str) -> String {
+fn mask_inline_verbatim(line: &str) -> Cow<'_, str> {
+    // Most lines need no masking. Avoid allocating a character buffer on
+    // each indentation, suppression and environment scan of ordinary TeX.
+    if !line.contains(r"\verb") && !line.contains(r"\lstinline") && !line.contains(r"\mint") {
+        return Cow::Borrowed(line);
+    }
     let mut chars: Vec<char> = line.chars().collect();
     let mut matches = VerbatimMatches::default();
     let mut index = 0;
@@ -2101,7 +2182,7 @@ fn mask_inline_verbatim(line: &str) -> String {
         escaped = chars[index] == '\\' && !escaped;
         index += 1;
     }
-    chars.into_iter().collect()
+    Cow::Owned(chars.into_iter().collect())
 }
 
 fn inline_verbatim_span_end(
@@ -3460,6 +3541,101 @@ mod tests {
             )),
             "{diagnostics:#?}"
         );
+    }
+
+    #[test]
+    fn twocolumn_indents_the_title_block_and_nested_environments() {
+        let path = Path::new("paper.tex");
+        let source = concat!(
+            "\\twocolumn[\n",
+            "\\icmltitle{Title}\n\n",
+            "\\begin{icmlauthorlist}\n",
+            "\t\\icmlauthor{Author}{uw}\n",
+            "\\end{icmlauthorlist}\n\n",
+            "\\vskip 0.3in\n",
+            "\t]\n",
+            "\\section{Introduction}\n",
+        );
+        let expected = concat!(
+            "\\twocolumn[\n",
+            "\t\\icmltitle{Title}\n\n",
+            "\t\\begin{icmlauthorlist}\n",
+            "\t\t\\icmlauthor{Author}{uw}\n",
+            "\t\\end{icmlauthorlist}\n\n",
+            "\t\\vskip 0.3in\n",
+            "]\n",
+            "\\section{Introduction}\n",
+        );
+        for (style, unit) in [(IndentStyle::Tabs, "\t"), (IndentStyle::Spaces, "  ")] {
+            let config = LintConfig {
+                indent_style: style,
+                indent_size: 2,
+                ..LintConfig::default()
+            };
+            let source = source.replace('\t', unit);
+            let diagnostics = lint_source(path, &source, &config);
+            let lines = diagnostics
+                .iter()
+                .filter(|d| d.rule == "indent/size")
+                .map(|d| d.line)
+                .collect::<Vec<_>>();
+            assert_eq!(lines, [2, 4, 5, 6, 8, 9]);
+            let (fixed, edits) = fix_source(path, &source, &config);
+            assert_eq!(edits, lines.len());
+            assert_eq!(fixed, expected.replace('\t', unit));
+            assert!(lint_source(path, &fixed, &config).is_empty());
+            assert_eq!(fix_source(path, &fixed, &config).1, 0);
+        }
+    }
+
+    #[test]
+    fn multiline_brackets_nest_with_or_without_a_command() {
+        let path = Path::new("paper.tex");
+        let config = LintConfig::default();
+        let cases = [
+            (
+                "\\usepackage[\ncolorlinks,\nbookmarks\n]{hyperref}\n",
+                "\\usepackage[\n\tcolorlinks,\n\tbookmarks\n]{hyperref}\n",
+            ),
+            (
+                "[\n\\custom[\nfirst value,\nsecond value\n] ]\n",
+                "[\n\t\\custom[\n\t\tfirst value,\n\t\tsecond value\n] ]\n",
+            ),
+            ("[a\nb]\nc\n", "[a\n\tb]\nc\n"),
+            ("[\n[\nx\n]\n", "[\n[\n\tx\n]\n"),
+            ("\\setup{[\nx\n\t]}\n", "\\setup{[\n\tx\n]}\n"),
+        ];
+        for (source, expected) in cases {
+            let (fixed, _) = fix_source(path, source, &config);
+            assert_eq!(fixed, expected, "{source:?}");
+            assert_eq!(fix_source(path, &fixed, &config).1, 0);
+        }
+    }
+
+    #[test]
+    fn multiline_brackets_respect_groups_math_and_surrounding_indentation() {
+        let source = concat!(
+            "\\twocolumn[Short title]\n",
+            "\\begin{center}\n",
+            "\t\\twocolumn [ % ]\n",
+            "\t\t\\title{A ] in braces} % ]\n",
+            "\t\tText \\verb|]|\n",
+            "\t\t\\begin{verbatim}\n",
+            "] [\n",
+            "\t\t\\end{verbatim}\n",
+            "\t\t\\includegraphics[width=1in]{logo}\n",
+            "\t\t\\[\n",
+            "\t\t\tx = y\n",
+            "\t\t\\]\n",
+            "\t\t\\vskip 0.3in\n",
+            "\t]\n",
+            "\\end{center}\n",
+            "\\twocolumn\n",
+            "Ordinary text [\n",
+            "\\section{Next}\n",
+        );
+        let diagnostics = lint_source(Path::new("paper.tex"), source, &LintConfig::default());
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
     }
 
     #[test]

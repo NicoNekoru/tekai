@@ -2334,9 +2334,23 @@ mod tests {
         }
     }
     fn native_temporary() -> NativeHandle {
-        let handle = NativeHandle(unsafe { libc::tmpfile() });
-        assert!(!handle.0.is_null());
-        handle
+        let stream = unsafe { libc::tmpfile() };
+        if !stream.is_null() {
+            return NativeHandle(stream);
+        }
+        // Some libc implementations ignore TMPDIR and require /tmp. Use a
+        // separate unlinked file in the test directory in that case. Only
+        // construct the fclose guard after libc takes ownership of a valid fd.
+        let file = temporary();
+        let fd = unsafe { libc::dup(fileno(file.0)) };
+        assert!(fd >= 0, "dup: {}", io::Error::last_os_error());
+        let stream = unsafe { libc::fdopen(fd, c"w+b".as_ptr()) };
+        if stream.is_null() {
+            let error = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            panic!("fdopen: {error}");
+        }
+        NativeHandle(stream)
     }
 
     #[test]
