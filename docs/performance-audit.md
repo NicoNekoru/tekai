@@ -201,6 +201,9 @@ commands, inference assumptions and retained-artifact requirements.
   rebuilds while `make` can reuse up-to-date figures. Build-state schema 45
   invalidates earlier unsafe states. Whole-document caching of this workflow
   requires complete figure-child dependency provenance.
+- Schema 46 also invalidates PDFs from the earlier Type 1 encoding and
+  ToUnicode paths. Preamble schema 3 requires a fresh lookup after the
+  changes to package search and dotted TeX names.
 - Current-pass and whole-build generated observations each have a 4 MiB budget.
   They preserve earlier-pass outputs without enumerating historical output
   trees. Oversized coverage declines publication rather than becoming a hit.
@@ -210,7 +213,9 @@ commands, inference assumptions and retained-artifact requirements.
   power-loss durability.
 - Settled-cache schema 6 records only current-job recorder outputs and
   scheduler-declared sidecars, not every matching file in a shared output
-  directory. Earlier shared entries are rejected. Artifact copies stream from
+  directory. Restore checks each path for symlinks below the selected root
+  and replaces files atomically to avoid truncating unrelated hard links.
+  Earlier shared entries are rejected. Artifact copies stream from
   files; pre-final-PDF snapshots use private on-disk copies with scoped cleanup,
   rather than retaining and cloning full sidecar payloads. Without a recorder,
   a pre-PDF snapshot is unavailable and cannot authorize shared publication.

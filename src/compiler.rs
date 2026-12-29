@@ -15,14 +15,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use glob::{MatchOptions, glob_with};
 use serde::{Deserialize, Serialize};
 
-// Version 44 could publish warm PGF figures without their child dependencies.
-// Reject those local states and shared artifacts before the early cache hit.
-const BUILD_STATE_VERSION: u32 = 45;
+// Old PDFs can contain the previous Type 1 encoding and Unicode mappings.
+// Dotted TeX inputs and package lookup also changed for precompiled roots.
+const BUILD_STATE_VERSION: u32 = 46;
 const BIB_STATE_VERSION: u32 = 12;
 const INDEX_STATE_VERSION: u32 = 11;
 const SPLIT_INDEX_STATE_VERSION: u32 = 1;
 const EXTERNAL_TOOL_STATE_VERSION: u32 = 2;
-const PREAMBLE_FORMAT_STATE_VERSION: u32 = 2;
+const PREAMBLE_FORMAT_STATE_VERSION: u32 = 3;
 // Earlier shared entries could contain sidecars belonging to other jobs.
 const SETTLED_AUX_CACHE_STATE_VERSION: u32 = 6;
 
@@ -2899,11 +2899,14 @@ fn restore_settled_aux_cache_if_fresh(
             return Ok(None);
         }
         let cached = files_dir.join(&relative);
-        if !cached.is_file() {
-            return Ok(None);
-        }
         let destination = out_dir.join(&relative);
         let restores_pdf = destination == pdf_path;
+        if !(restores_pdf || is_settled_aux_cache_sidecar(&relative))
+            || !regular_artifact_path(&files_dir, &relative, false)
+            || !regular_artifact_path(out_dir, &relative, true)
+        {
+            return Ok(None);
+        }
         let rewrite_output_paths = is_aux_tool_state_cache_file(&relative);
         files.push((cached, destination, rewrite_output_paths, restores_pdf));
     }
@@ -2933,7 +2936,7 @@ fn restore_settled_aux_cache_if_fresh(
                 )
             })?;
         } else {
-            fs::copy(&cached, &destination).with_context(|| {
+            copy_artifact_atomically(&cached, &destination).with_context(|| {
                 format!(
                     "failed to restore cached aux sidecar {} to {}",
                     cached.display(),
@@ -3042,9 +3045,29 @@ fn save_settled_aux_cache(
     Ok(())
 }
 
+// Check every component below the selected root. A lexical prefix alone
+// admits symlinked directories, and is_file() follows a symlink at the leaf.
+fn regular_artifact_path(root: &Path, relative: &Path, allow_missing: bool) -> bool {
+    if !safe_relative_path(relative) {
+        return false;
+    }
+    let mut path = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if parts.peek().is_none() => return meta.is_file(),
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return allow_missing,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn settled_cache_file(out_dir: &Path, path: &Path) -> Option<SettledAuxCacheFile> {
     let relative = path.strip_prefix(out_dir).ok()?;
-    if !safe_relative_path(relative) {
+    if !regular_artifact_path(out_dir, relative, false) {
         return None;
     }
     Some(SettledAuxCacheFile {
@@ -3067,7 +3090,7 @@ fn settled_aux_cache_files(direct: DirectContext<'_>) -> Result<Vec<SettledAuxCa
     paths.dedup();
     Ok(paths
         .into_iter()
-        .filter(|path| is_settled_aux_cache_sidecar(path) && path.is_file())
+        .filter(|path| is_settled_aux_cache_sidecar(path))
         .filter_map(|path| settled_cache_file(direct.out_dir, &path))
         .collect())
 }
@@ -12313,6 +12336,23 @@ fn write_build_state_from_fingerprints(
 }
 
 fn write_state_atomically(path: &Path, source: &[u8]) -> Result<()> {
+    publish_atomically(path, |file| file.write_all(source))
+}
+
+fn copy_artifact_atomically(source: &Path, path: &Path) -> Result<()> {
+    // An existing regular file may be a hard link to an unrelated document.
+    // Never truncate it in place, even when restoring a large cached PDF.
+    publish_atomically(path, |file| {
+        let mut input = fs::File::open(source)?;
+        std::io::copy(&mut input, file)?;
+        Ok(())
+    })
+}
+
+fn publish_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().context("state path has no parent")?;
@@ -12327,7 +12367,7 @@ fn write_state_atomically(path: &Path, source: &[u8]) -> Result<()> {
         .create_new(true)
         .open(&temporary)?;
     let result = (|| {
-        file.write_all(source)?;
+        write(&mut file)?;
         drop(file);
         fs::rename(&temporary, path)
     })();
@@ -12615,16 +12655,15 @@ fn recorded_inputs_with_owned_outputs(
     let mut aliases = HashSet::new();
     let main = main.canonicalize().ok();
     let out_dir_canonical = out_dir.canonicalize().ok();
-    let recorded_generation_outputs = recorded_outputs(fls_path, doc_dir)?;
-    let recorded_generated = recorded_generation_outputs
-        .iter()
-        .map(|path| canonical_or_original(path))
-        .collect::<HashSet<_>>();
-    let recorded_owned = recorded_generation_outputs
-        .into_iter()
-        .filter(|path| is_settled_aux_cache_sidecar(path) || path_extension_is_any(path, &["fmt"]))
-        .map(|path| canonical_or_original(&path))
-        .collect::<HashSet<_>>();
+    let mut recorded_generated = HashSet::new();
+    let mut recorded_owned = HashSet::new();
+    for path in recorded_outputs(fls_path, doc_dir)? {
+        let canonical = canonical_or_original(&path);
+        if is_settled_aux_cache_sidecar(&path) || path_extension_is_any(&path, &["fmt"]) {
+            recorded_owned.insert(canonical.clone());
+        }
+        recorded_generated.insert(canonical);
+    }
     visit_recorded_lines(fls_path, |line| {
         let Some(raw_path) = line.strip_prefix("INPUT ") else {
             return Ok(());
@@ -18544,14 +18583,37 @@ mod tests {
         assert!(!staging.exists());
 
         let missing = root.join("missing.aux");
-        assert!(
-            snapshot_settled_cache_files(vec![
-                settled_cache_file(&root, &source).unwrap(),
-                settled_cache_file(&root, &missing).unwrap(),
-            ])
-            .is_err()
-        );
+        fs::write(&missing, b"temporary").unwrap();
+        let vanished = settled_cache_file(&root, &missing).unwrap();
+        fs::remove_file(&missing).unwrap();
+        let existing = settled_cache_file(&root, &source).unwrap();
+        assert!(snapshot_settled_cache_files(vec![existing, vanished]).is_err());
         assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settled_artifacts_do_not_follow_links_or_truncate_other_documents() {
+        use std::os::unix::fs::symlink;
+        let root = unique_temp_dir("tekai-artifact-links");
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let other = root.join("other.aux");
+        fs::write(&other, b"untouched").unwrap();
+        symlink(&other, out.join("alias.aux")).unwrap();
+        symlink(&root, out.join("nested")).unwrap();
+        for name in ["alias.aux", "nested/other.aux", "nested/new.aux"] {
+            assert!(settled_cache_file(&out, &out.join(name)).is_none());
+            assert!(!regular_artifact_path(&out, Path::new(name), true));
+        }
+        let cached = root.join("cached.aux");
+        let dest = out.join("main.aux");
+        fs::write(&cached, b"restored").unwrap();
+        fs::hard_link(&other, &dest).unwrap();
+        copy_artifact_atomically(&cached, &dest).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"untouched");
+        assert_eq!(fs::read(&dest).unwrap(), b"restored");
         fs::remove_dir_all(root).unwrap();
     }
 

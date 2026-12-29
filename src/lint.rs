@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1082,6 +1083,9 @@ fn lint_suppressions(source: &str) -> LintSuppressions {
     for (index, raw_line) in source.lines().enumerate() {
         let line_no = index + 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if !line.contains('%') {
+            continue;
+        }
         let masked = mask_inline_verbatim(line);
         let Some(comment) = tex_comment_text(&masked) else {
             continue;
@@ -2149,7 +2153,12 @@ fn line_starts_with_display_dollar(line: &str) -> bool {
     trimmed.starts_with("$$")
 }
 
-fn mask_inline_verbatim(line: &str) -> String {
+fn mask_inline_verbatim(line: &str) -> Cow<'_, str> {
+    // Most lines need no masking. Avoid allocating a character buffer on
+    // each indentation, suppression and environment scan of ordinary TeX.
+    if !line.contains(r"\verb") && !line.contains(r"\lstinline") && !line.contains(r"\mint") {
+        return Cow::Borrowed(line);
+    }
     let mut chars: Vec<char> = line.chars().collect();
     let mut matches = VerbatimMatches::default();
     let mut index = 0;
@@ -2173,7 +2182,7 @@ fn mask_inline_verbatim(line: &str) -> String {
         escaped = chars[index] == '\\' && !escaped;
         index += 1;
     }
-    chars.into_iter().collect()
+    Cow::Owned(chars.into_iter().collect())
 }
 
 fn inline_verbatim_span_end(

@@ -745,6 +745,26 @@ class RunnerTests(unittest.TestCase):
         self.audit = ci.PerformanceCI(self.args, self.work)
         self.addCleanup(self.audit.close)
 
+    def test_math_timing_tracks_each_build_and_stops_on_cache_skip(self):
+        report = dict(skipped=False, tex_runs=1, pdf_tex_runs=1, elapsed_ms=5,
+                      passes=[dict(tex_elapsed_ms=4)])
+        timer = Mock()
+        timer.execute.side_effect = [
+            dict(command_id=1, seconds=.500, stdout=json.dumps(report)),
+            dict(command_id=2, seconds=.007, stdout=json.dumps(report)),
+            dict(command_id=3, seconds=.001, stdout=json.dumps(dict(report, skipped=True))),
+        ]
+        with patch.object(self.audit, 'text', return_value='text'), \
+                patch.object(ci, 'math_text_matches', return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.audit.measure_math_builds(timer)
+        self.assertEqual(timer.execute.call_count, 3)
+        rows = self.audit.report['results']
+        self.assertEqual([row['evidence']['edit'] for row in rows], [0, 1, 2])
+        self.assertEqual(rows[-1]['correctness']['status'], 'failed')
+        timings = self.audit.report['fixture_timing_observations']
+        self.assertEqual(timings[1]['fields']['observed_wall_ms'], 7)
+
     def test_unicode_preview_keeps_byte_offset_with_legal_word_breaks(self):
         process = Mock()
         process.poll_exit.return_value = None

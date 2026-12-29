@@ -10,6 +10,7 @@ inputs, home directories and caches live in one temporary fixture directory.
 
 import argparse
 from collections import Counter
+from contextlib import closing
 import hashlib
 import json
 import math
@@ -1207,33 +1208,32 @@ class PerformanceCI(Audit):
         """Measure changed exact builds, including launch, outside PDF validation."""
         if not self.needs_pdftext('math-build'):
             return
+        # Reuse the paired benchmark's blocking exit observer and timeout
+        # cleanup. Polling at 5 ms cannot resolve a 10 ms target accurately.
+        from benchmark_runtime import Supervisor
+        captures = self.project('math-captures')
+        with closing(Supervisor(captures, self.args.timeout, time.monotonic() + 600)) as timer:
+            self.measure_math_builds(timer)
+
+    def measure_math_builds(self, timer):
         for pages in (1, 50):
             project = self.project(f'math-{pages}')
             command = self.build_command(project)
             env = self.environment(project)
             samples = []
-            count = 5 if self.args.quick else 20
+            count = 20
             for edit in range(count + 1):
                 document(project, math_document(edit, pages))
-                process = self.start(command, project, env)
-                try:
-                    observed = process.wait_for_exit(timeout=self.args.timeout)
-                except subprocess.TimeoutExpired:
-                    process.timed_out = True
-                    raise
-                finally:
-                    self.stop(process)
-                # Includes exit polling (5 ms), excludes cleanup and JSON persistence.
-                wall_ms = (observed.completion - process.launch_timing[2]) * 1000
-                stdout, stderr, truncated = self.captured(process)
-                build = self.parsed(dict(code=observed.code, stdout=stdout,
-                                         stderr_tail=stderr, stdout_truncated=truncated))
+                # Supervisor raises on a nonzero exit, timeout or truncated capture.
+                result = timer.execute(command, project, env)
+                wall_ms = result['seconds'] * 1000
+                build = self.parsed(dict(result, code=0))
                 compiled = (not build['skipped'] and build['tex_runs'] > 0
                             and build.get('pdf_tex_runs', 0) > 0)
                 matches = math_text_matches(self.text(project), edit, pages)
                 self.record('math-build', pages=pages, edit=edit, compiled=compiled,
                             text_matches=matches, build=build, observed_wall_ms=wall_ms,
-                            command_id=process.command_id)
+                            math_command_id=result['command_id'])
                 if not compiled or not matches:
                     return
                 tex_ms = sum(item['tex_elapsed_ms'] for item in build['passes'])
