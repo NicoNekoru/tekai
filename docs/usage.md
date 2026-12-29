@@ -405,9 +405,10 @@ tekai format paper --allow-warnings
 ```
 
 `format` uses the existing lint fixer. It repairs dollar-math delimiters,
-indentation style, and environment/display-math indentation. It preserves
-valid braced continuation indentation, Unicode text, line endings, and the
-presence or absence of a final newline. Disabled rules, suppression comments,
+indentation style, and indentation in environments, display math, and
+multiline square brackets. It preserves valid braced continuation indentation,
+Unicode text, line endings, and the presence or absence of a final newline.
+Disabled rules, suppression comments,
 and verbatim content are respected. Prose wrapping, long lines, prime notation,
 and structurally ambiguous math are reported without automatic rewrites.
 Formatting never invokes TeX or other build tools.
@@ -461,8 +462,8 @@ applied before resolving this source graph.
 
 `check --fix` rewrites deterministic, safe fixes, lints the updated sources,
 and builds only when the remaining diagnostics pass. It currently fixes
-dollar-math delimiters, indentation style, and environment/display-math
-indentation. It does not rewrite prose, long lines,
+dollar-math delimiters, indentation style, and indentation in environments,
+display math, and multiline square brackets. It does not rewrite prose, long lines,
 prime notation, or structurally ambiguous math. Suppression comments and disabled
 rules are respected. If non-fixable warnings remain, pass `--allow-warnings` to
 continue to the build. Use `format` for the same repairs without a build.
@@ -481,6 +482,13 @@ The default `indent_style = "tabs"` requires one tab per environment level.
 Set `indent_style = "spaces"` to use `indent_size` spaces per level.
 In tab mode, `indent_size` is the visual width used when `format` or
 `check --fix` converts existing space indentation. The default width is 4.
+
+With `indent_environments` enabled, each matched pair of square brackets
+that spans multiple lines adds one indentation level to its contents.
+This applies to standalone brackets and to arguments such as
+`\twocolumn[...]` and `\usepackage[...]{...}`. A leading `]` aligns with
+its opener. Nested environments and bracket pairs add their own levels.
+The display math delimiters `\[` and `\]` follow `indent_display_math`.
 
 Multiline braced arguments such as `\hypersetup{...}` may use up to one extra
 indentation level per open brace. Continuation indentation is optional, so
