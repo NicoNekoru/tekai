@@ -15,7 +15,7 @@ pub use crate::generated::backend::avl::{
 };
 
 use crate::byte_string::isdigit;
-use crate::byte_string::{strcat, strchr, strcmp, strcpy, strlen, strncat, strncmp, strrchr};
+use crate::byte_string::{strcat, strchr, strcmp, strcpy, strlen, strncmp, strrchr};
 
 use crate::allocation::free;
 use crate::backend_parse::{copy_without_spaces, Cursor, FieldError};
@@ -399,10 +399,8 @@ unsafe fn set_glyph_unicode(
 
     let mut buf: [::core::ffi::c_char; 256] = [0; 256];
     let mut buf2: [::core::ffi::c_char; 256] = [0; 256];
-    let mut p: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<::core::ffi::c_char>();
     let mut p2: *const ::core::ffi::c_char = ::core::ptr::null::<::core::ffi::c_char>();
     let mut code: ::core::ffi::c_long = 0;
-    let mut last_component: boolean = 0;
     let mut tmp: glyph_unicode_entry = glyph_unicode_entry {
         name: ::core::ptr::null_mut::<::core::ffi::c_char>(),
         code: 0,
@@ -415,127 +413,43 @@ unsafe fn set_glyph_unicode(
     {
         return;
     }
-    p = strchr(s, '.' as i32);
-    if !p.is_null() {
-        *(&raw mut buf as *mut ::core::ffi::c_char) = 0 as ::core::ffi::c_char;
-        strncat(
-            &raw mut buf as *mut ::core::ffi::c_char,
-            s,
-            p.offset_from(s) as ::core::ffi::c_long as size_t,
-        );
-        s = &raw mut buf as *mut ::core::ffi::c_char;
-    }
-    if strlen(s) == 0 as size_t {
+    // Literal encodings have no 255-byte word limit. Strip the variant
+    // suffix before checking the lookup key, and never map a truncated name.
+    let name = CStr::from_ptr(s).to_bytes();
+    let stem = name.split(|&b| b == b'.').next().unwrap_or_default();
+    if stem.is_empty() || stem.len() >= buf.len() {
         return;
     }
-    p = strchr(s, '_' as i32);
-    if !p.is_null() {
-        if !(strlen(s) < ::core::mem::size_of::<[::core::ffi::c_char; 256]>() as usize)
-            as ::core::ffi::c_int as ::core::ffi::c_long
-            != 0
-        {
-            __assert_rtn(
-                b"set_glyph_unicode\0" as *const u8 as *const ::core::ffi::c_char,
-                b"tounicode.c\0" as *const u8 as *const ::core::ffi::c_char,
-                222 as ::core::ffi::c_int,
-                b"strlen(s) < sizeof(buf)\0" as *const u8 as *const ::core::ffi::c_char,
-            );
-        } else {
-        };
-        if s != &raw mut buf as *mut ::core::ffi::c_char as *const ::core::ffi::c_char {
-            strcpy(&raw mut buf as *mut ::core::ffi::c_char, s);
-            p = strchr(&raw mut buf as *mut ::core::ffi::c_char, '_' as i32);
-            s = &raw mut buf as *mut ::core::ffi::c_char;
-        }
-        *(&raw mut buf2 as *mut ::core::ffi::c_char) = 0 as ::core::ffi::c_char;
-        last_component = false_0 as boolean;
-        loop {
-            *p = 0 as ::core::ffi::c_char;
+    if stem.len() != name.len() || stem.contains(&b'_') {
+        std::ptr::copy_nonoverlapping(stem.as_ptr(), buf.as_mut_ptr().cast(), stem.len());
+        s = buf.as_ptr();
+    }
+    if stem.contains(&b'_') {
+        // A composite can expand to more UTF-16 digits than its input length.
+        // Split the local copy only, leaving the descriptor's names immutable.
+        let mut digits = Vec::new();
+        let mut start = 0;
+        for end in 0..=stem.len() {
+            if end < stem.len() && stem[end] != b'_' {
+                continue;
+            }
+            buf[end] = 0;
             tmp.code = UNI_UNDEF as integer;
-            set_glyph_unicode(s, tfmname, &raw mut tmp);
-            match tmp.code {
-                UNI_UNDEF => {}
-                UNI_STRING => {
-                    if tmp.unicode_seq.is_null() as ::core::ffi::c_int as ::core::ffi::c_long != 0 {
-                        __assert_rtn(
-                            b"set_glyph_unicode\0" as *const u8 as *const ::core::ffi::c_char,
-                            b"tounicode.c\0" as *const u8 as *const ::core::ffi::c_char,
-                            238 as ::core::ffi::c_int,
-                            b"tmp.unicode_seq != NULL\0" as *const u8 as *const ::core::ffi::c_char,
-                        );
-                    } else {
-                    };
-                    if !(strlen(&raw mut buf2 as *mut ::core::ffi::c_char)
-                        .wrapping_add(strlen(tmp.unicode_seq))
-                        < ::core::mem::size_of::<[::core::ffi::c_char; 256]>() as usize)
-                        as ::core::ffi::c_int as ::core::ffi::c_long
-                        != 0
-                    {
-                        __assert_rtn(
-                            b"set_glyph_unicode\0" as *const u8 as *const ::core::ffi::c_char,
-                            b"tounicode.c\0" as *const u8 as *const ::core::ffi::c_char,
-                            239 as ::core::ffi::c_int,
-                            b"strlen(buf2) + strlen(tmp.unicode_seq) < sizeof(buf2)\0" as *const u8
-                                as *const ::core::ffi::c_char,
-                        );
-                    } else {
-                    };
-                    strcat(&raw mut buf2 as *mut ::core::ffi::c_char, tmp.unicode_seq);
-                }
-                UNI_EXTRA_STRING => {
-                    if !(strlen(&raw mut buf2 as *mut ::core::ffi::c_char)
-                        .wrapping_add(strlen(tmp.unicode_seq))
-                        < ::core::mem::size_of::<[::core::ffi::c_char; 256]>() as usize)
-                        as ::core::ffi::c_int as ::core::ffi::c_long
-                        != 0
-                    {
-                        __assert_rtn(
-                            b"set_glyph_unicode\0" as *const u8 as *const ::core::ffi::c_char,
-                            b"tounicode.c\0" as *const u8 as *const ::core::ffi::c_char,
-                            243 as ::core::ffi::c_int,
-                            b"strlen(buf2) + strlen(tmp.unicode_seq) < sizeof(buf2)\0" as *const u8
-                                as *const ::core::ffi::c_char,
-                        );
-                    } else {
-                    };
-                    strcat(&raw mut buf2 as *mut ::core::ffi::c_char, tmp.unicode_seq);
-                    if !tmp.unicode_seq.is_null() {
-                        free(tmp.unicode_seq as *mut ::core::ffi::c_void);
-                    }
-                    tmp.unicode_seq = ::core::ptr::null_mut::<::core::ffi::c_char>();
-                }
-                _ => {
-                    if !(tmp.code >= 0 as ::core::ffi::c_int) as ::core::ffi::c_int
-                        as ::core::ffi::c_long
-                        != 0
-                    {
-                        __assert_rtn(
-                            b"set_glyph_unicode\0" as *const u8 as *const ::core::ffi::c_char,
-                            b"tounicode.c\0" as *const u8 as *const ::core::ffi::c_char,
-                            249 as ::core::ffi::c_int,
-                            b"tmp.code >= 0\0" as *const u8 as *const ::core::ffi::c_char,
-                        );
-                    } else {
-                    };
-                    strcat(
-                        &raw mut buf2 as *mut ::core::ffi::c_char,
-                        utf16be_str(tmp.code as ::core::ffi::c_long),
-                    );
-                }
-            }
-            if last_component != 0 {
-                break;
-            }
-            s = p.offset(1 as ::core::ffi::c_int as isize);
-            p = strchr(s, '_' as i32);
-            if p.is_null() {
-                p = strchr(s, 0 as ::core::ffi::c_int);
-                last_component = true_0 as boolean;
+            set_glyph_unicode(buf.as_ptr().add(start), tfmname, &raw mut tmp);
+            start = end + 1;
+            let sequence = match tmp.code {
+                UNI_UNDEF => continue,
+                UNI_STRING | UNI_EXTRA_STRING => tmp.unicode_seq,
+                code => utf16be_str(code as ::core::ffi::c_long),
+            };
+            digits.extend_from_slice(CStr::from_ptr(sequence).to_bytes());
+            if tmp.code == UNI_EXTRA_STRING {
+                free(sequence.cast());
             }
         }
+        digits.push(0);
         (*gp).code = UNI_EXTRA_STRING as integer;
-        (*gp).unicode_seq = xstrdup(&raw mut buf2 as *mut ::core::ffi::c_char as const_string)
-            as *mut ::core::ffi::c_char;
+        (*gp).unicode_seq = xstrdup(digits.as_ptr().cast()) as *mut ::core::ffi::c_char;
         return;
     }
     crate::utils::snprintf_args(

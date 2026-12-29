@@ -224,6 +224,76 @@ fn cache_inventory(root: &Path) -> Vec<CacheEntry> {
 }
 
 #[test]
+fn type1_subsets_and_unicode_maps_use_the_final_encoding() {
+    let project = Project::new();
+    assert_eq!(project.compile("good.tex", "0"), EngineCompletion::Clean);
+    let bundled = walkdir::WalkDir::new(project.0.join("cache/engine"))
+        .into_iter()
+        .map(|entry| entry.unwrap().into_path())
+        .find(|path| path.ends_with("fonts/type1/public/amsfonts/cm/cmr10.pfb"))
+        .unwrap();
+    let font = fs::read(bundled).unwrap();
+    assert_eq!(&font[..2], &[128, 1]);
+    let end = 6 + u32::from_le_bytes(font[2..6].try_into().unwrap()) as usize;
+    let ascii = std::str::from_utf8(&font[6..end]).unwrap();
+    let before = &ascii[..ascii.find("/Encoding").unwrap()];
+    let after = &ascii[ascii.find("currentdict end").unwrap()..];
+    fs::write(
+        project.0.join("encoding.tex"),
+        r"\pdfmapline{=cmr10 CMR10 <probe.pfb}
+\pdfcompresslevel=0
+\pdfobjcompresslevel=0
+\pdfgentounicode=1
+\documentclass{article}
+\pagestyle{empty}
+\begin{document}
+\font\probe=cmr10 at 10pt
+\probe ABC
+\end{document}
+",
+    )
+    .unwrap();
+
+    // Change only the cleartext encoding of a local copy. Keep the real
+    // encrypted glyph programs to exercise subsetting and later ToUnicode.
+    let composite = vec!["A"; 80].join("_");
+    let program = format!(
+        "/Encoding 256 array\n\
+         0 1 255 {{1 index exch /.notdef put}} for\n\
+         dup 65 /A put dup 66 /B put dup 67 /C put\n\
+         dup dup 65 exch 65 get put\n\
+         dup dup 65 2 getinterval 66 exch putinterval\n\
+         dup 68 /D put dup 68 /.notdef put dup 69 /{composite} put\n\
+         readonly def\n"
+    );
+    let literal = format!(
+        "/Encoding[{} % ignored /Z\n/A/A/B/.notdef/{composite}/{}.alt] readonly def\n",
+        "/.notdef".repeat(65),
+        "Z".repeat(4096)
+    );
+    for encoding in [program, literal] {
+        let segment = format!("{before}{encoding}{after}");
+        let mut probe = font[..2].to_vec();
+        probe.extend_from_slice(&u32::try_from(segment.len()).unwrap().to_le_bytes());
+        probe.extend_from_slice(segment.as_bytes());
+        probe.extend_from_slice(&font[end..]);
+        fs::write(project.0.join("probe.pfb"), probe).unwrap();
+        assert_eq!(
+            project.compile("encoding.tex", "0"),
+            EngineCompletion::Clean
+        );
+
+        let pdf = fs::read(project.0.join("encoding.pdf")).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("dup 65 /A put\ndup 66 /A put\ndup 67 /B put\n"));
+        assert!(text.contains("<41> <0041>"));
+        assert!(text.contains("<42> <43> <0041>"));
+        assert!(!text.contains("<44> <0044>"));
+        assert!(text.contains(&format!("<45> <{}>", "0041".repeat(80))));
+    }
+}
+
+#[test]
 fn completion_failures_and_changed_configuration_leave_clean_reusable_entries() {
     let parent_directory = std::env::current_dir().unwrap();
     let parent_epoch = std::env::var_os("SOURCE_DATE_EPOCH");

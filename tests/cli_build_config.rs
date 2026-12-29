@@ -1,5 +1,7 @@
+mod common;
+
+use common::unique_temp_dir;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::Value;
@@ -32,7 +34,6 @@ fn build_uses_configured_fast_preview_defaults() {
     }
 
     let root = unique_temp_dir("tekai-cli-build-config-fast");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     fs::write(root.join("main.tex"), FINAL_GRAPHICX_MISSING_IMAGE_DOC)
         .expect("failed to write TeX source");
     fs::write(
@@ -138,7 +139,6 @@ fn explicit_build_flags_override_config_defaults() {
     }
 
     let root = unique_temp_dir("tekai-cli-build-config-override");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     fs::write(root.join("main.tex"), MINIMAL_DOC).expect("failed to write TeX source");
     fs::write(
         root.join("tekai.toml"),
@@ -192,17 +192,4 @@ fn command_available(name: &str) -> bool {
 
 fn toml_basic_string_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

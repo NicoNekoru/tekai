@@ -1,5 +1,7 @@
+use super::unique_temp_dir;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tekai::compiler::{
     BibMode, BuildOptions, DraftPrepass, Engine, Runner, build, build_dependency_paths,
@@ -17,7 +19,6 @@ const DATA_SOURCE: &str = "Recorded data dependency.\n";
 fn lint_source_graph_contains_only_referenced_lintable_sources() {
     let _test_guard = super::lock();
     let root = unique_temp_dir("tekai-lint-source-graph-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let section = root.join("section.tex");
     let package = root.join("localpkg.sty");
@@ -51,7 +52,6 @@ fn direct_build_state_tracks_nonstandard_source_dependencies() {
     }
 
     let root = unique_temp_dir("tekai-dependency-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let data = root.join("values.dat");
     let out_dir = root.join("out");
@@ -115,19 +115,6 @@ fn command_available(program: &str) -> bool {
             std::env::split_paths(&paths).any(|directory| directory.join(program).is_file())
         })
         .unwrap_or(false)
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }
 
 fn rewrite_same_contents_with_different_mtime(path: &Path, contents: &str) {

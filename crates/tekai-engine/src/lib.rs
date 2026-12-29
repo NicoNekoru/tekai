@@ -95,6 +95,7 @@ mod termination;
 mod time;
 mod ttf_name;
 mod ttf_post;
+mod type1_encoding;
 mod utils;
 mod web2c;
 mod working_directory;

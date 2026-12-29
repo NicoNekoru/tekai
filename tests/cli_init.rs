@@ -1,5 +1,7 @@
+mod common;
+
+use common::unique_temp_dir;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
 use tekai::compiler::{BibMode, DraftPrepass, Engine, Runner};
@@ -9,7 +11,6 @@ use tekai::lint::{IndentStyle, ProseWrap};
 #[test]
 fn init_writes_a_complete_loadable_default_config() {
     let root = unique_temp_dir("tekai-cli-init");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
 
     let output = Command::new(env!("CARGO_BIN_EXE_tekai"))
         .arg("init")
@@ -63,7 +64,6 @@ fn init_writes_a_complete_loadable_default_config() {
 #[test]
 fn init_preserves_an_existing_config_unless_forced() {
     let root = unique_temp_dir("tekai-cli-init-force");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let path = root.join("custom.toml");
     fs::write(&path, "keep me\n").expect("failed to write existing config");
 
@@ -84,17 +84,4 @@ fn init_preserves_an_existing_config_unless_forced() {
     assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
 
     let _ = fs::remove_dir_all(root);
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

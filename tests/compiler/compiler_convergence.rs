@@ -1,5 +1,7 @@
+use super::unique_temp_dir;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tekai::compiler::{BibMode, BuildOptions, DraftPrepass, Engine, Runner, build};
 
@@ -71,7 +73,6 @@ fn direct_runner_tracks_generated_output_changes_even_when_log_is_silent() {
     let _environment = super::compiler_cache::bundled_environment();
 
     let root = unique_temp_dir("tekai-convergence-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, SILENT_GENERATED_CHANGE_DOC).expect("failed to write test document");
@@ -107,7 +108,6 @@ fn direct_runner_promotes_after_stale_file_change_warning_without_standard_file_
     }
 
     let root = unique_temp_dir("tekai-stale-file-change-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, STALE_DRAFT_FILE_CHANGE_DOC).expect("failed to write test document");
@@ -150,7 +150,6 @@ fn direct_runner_reruns_when_promoted_pdf_changes_standard_sidecars() {
     }
 
     let root = unique_temp_dir("tekai-changed-standard-sidecar-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, CHANGED_STANDARD_SIDECAR_DOC).expect("failed to write test document");
@@ -230,17 +229,4 @@ fn tex_file_available(name: &str) -> bool {
         .output()
         .map(|output| output.status.success() && !output.stdout.is_empty())
         .unwrap_or(false)
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

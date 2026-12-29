@@ -1,5 +1,7 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use super::unique_temp_dir;
 use std::process::Command;
 
 use tekai::compiler::{BibMode, BuildOptions, DraftPrepass, Engine, Runner, build};
@@ -279,7 +281,6 @@ Hash \nativehash.
 fn tekai_pdftex_native_backend_builds_minimal_document() {
     let _test_guard = super::lock();
     let root = unique_temp_dir("tekai-pdftex-native");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, NATIVE_DOC).expect("failed to write TeX source");
@@ -307,7 +308,6 @@ fn tekai_pdftex_certified_backend_uses_pdflatex_final_artifact() {
     }
 
     let root = unique_temp_dir("tekai-pdftex-certified");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, NATIVE_DOC).expect("failed to write TeX source");
@@ -341,7 +341,6 @@ fn tekai_pdftex_certified_backend_uses_pdflatex_final_artifact() {
 fn tekai_pdftex_native_backend_handles_pdftex_primitive_registers() {
     let _test_guard = super::lock();
     let root = unique_temp_dir("tekai-pdftex-native-pdf-primitives");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, NATIVE_PDFTEX_PRIMITIVES_DOC).expect("failed to write TeX source");
@@ -434,7 +433,6 @@ fn tekai_pdftex_native_backend_handles_pdftex_primitive_registers() {
 fn tekai_pdftex_native_backend_writes_table_of_contents() {
     let _test_guard = super::lock();
     let root = unique_temp_dir("tekai-pdftex-native-toc");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, NATIVE_TOC_DOC).expect("failed to write TeX source");
@@ -470,7 +468,6 @@ fn tekai_pdftex_native_backend_writes_table_of_contents() {
 fn tekai_pdftex_native_backend_writes_float_lists() {
     let _test_guard = super::lock();
     let root = unique_temp_dir("tekai-pdftex-native-float-lists");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, NATIVE_FLOAT_LIST_DOC).expect("failed to write TeX source");
@@ -514,7 +511,6 @@ fn tekai_pdftex_native_backend_writes_index_sidecar() {
         return;
     }
     let root = unique_temp_dir("tekai-pdftex-native-index");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, NATIVE_INDEX_DOC).expect("failed to write TeX source");
@@ -549,7 +545,6 @@ fn tekai_pdftex_native_backend_writes_index_sidecar() {
 fn tekai_pdftex_native_backend_writes_pdf_metadata() {
     let _test_guard = super::lock();
     let root = unique_temp_dir("tekai-pdftex-native-pdf-metadata");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, NATIVE_PDF_METADATA_DOC).expect("failed to write TeX source");
@@ -594,7 +589,6 @@ fn tekai_pdftex_native_backend_writes_pdf_metadata() {
 fn tekai_pdftex_native_backend_writes_hyperref_out() {
     let _test_guard = super::lock();
     let root = unique_temp_dir("tekai-pdftex-native-hyperref-out");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let refs = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -636,7 +630,6 @@ fn tekai_pdftex_native_backend_writes_hyperref_out() {
 fn tekai_pdftex_native_auto_mode_stays_single_pass_without_external_bibtex() {
     let _test_guard = super::lock();
     let root = unique_temp_dir("tekai-pdftex-native-single-pass");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let refs = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -675,7 +668,6 @@ fn tekai_pdftex_falls_back_to_real_pdflatex_for_unsupported_documents() {
     }
 
     let root = unique_temp_dir("tekai-pdftex-fallback");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, FALLBACK_DOC).expect("failed to write TeX source");
@@ -695,7 +687,6 @@ fn tekai_pdftex_falls_back_to_real_pdflatex_for_unsupported_documents() {
 fn tekai_pdftex_native_backend_writes_synctex_when_requested() {
     let _test_guard = super::lock();
     let root = unique_temp_dir("tekai-pdftex-native-synctex");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, NATIVE_DOC).expect("failed to write TeX source");
@@ -731,7 +722,6 @@ fn tekai_pdftex_fallback_preserves_pdflatex_bibtex_scheduler() {
     }
 
     let root = unique_temp_dir("tekai-pdftex-fallback-bibtex");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let main = root.join("main.tex");
     let refs = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -817,11 +807,4 @@ fn pdf_info_text(pdf: &Path) -> String {
 
 fn compact_text(text: &str) -> String {
     text.replace("-\n", "").split_whitespace().collect()
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!("{prefix}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&path);
-    path
 }

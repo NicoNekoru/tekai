@@ -1,5 +1,7 @@
+use super::unique_temp_dir;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -70,7 +72,6 @@ fn direct_runner_builds_and_caches_biber_output() {
 
     let _guard = BIBER_TEST_LOCK.lock().expect("Biber test lock poisoned");
     let root = unique_temp_dir("tekai-biber-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let refs = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -129,7 +130,6 @@ fn direct_runner_auto_runs_current_bibtex_aux_and_biber_control_files() {
 
     let _guard = BIBER_TEST_LOCK.lock().expect("Biber test lock poisoned");
     let root = unique_temp_dir("tekai-mixed-bib-backends-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let refs = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -173,7 +173,6 @@ fn direct_runner_skips_tex_when_biber_preflight_output_is_unchanged() {
 
     let _guard = BIBER_TEST_LOCK.lock().expect("Biber test lock poisoned");
     let root = unique_temp_dir("tekai-biber-unchanged-output-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let refs = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -224,7 +223,6 @@ fn direct_runner_auto_prefers_current_bibtex_aux_over_stale_bcf() {
 
     let _guard = BIBER_TEST_LOCK.lock().expect("Biber test lock poisoned");
     let root = unique_temp_dir("tekai-biblatex-backend-switch-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let refs = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -271,7 +269,6 @@ fn direct_runner_ignores_stale_bcf_when_current_tex_run_has_no_biber_control_fil
 
     let _guard = BIBER_TEST_LOCK.lock().expect("Biber test lock poisoned");
     let root = unique_temp_dir("tekai-stale-bcf-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let refs = root.join("refs.bib");
     let out_dir = root.join("out");
@@ -333,17 +330,4 @@ fn tex_file_available(name: &str) -> bool {
         .output()
         .map(|output| output.status.success() && !output.stdout.is_empty())
         .unwrap_or(false)
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

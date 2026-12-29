@@ -1,5 +1,8 @@
+mod common;
+
+use common::unique_temp_dir;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tekai::lint::{IndentStyle, LintConfig, fix_paths, lint_paths, lint_source, preview_fixes};
 
@@ -63,7 +66,6 @@ fn indentation_tracks_environments() {
 #[test]
 fn lint_paths_descends_into_directories() {
     let root = unique_temp_dir("tekai-lint-paths");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     fs::write(
         &source,
@@ -81,7 +83,6 @@ fn lint_paths_descends_into_directories() {
 #[test]
 fn lint_paths_collects_tex_like_extensions_case_insensitively() {
     let root = unique_temp_dir("tekai-lint-extension-case");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("PAPER.TEX");
     fs::write(&source, "Text $x$.\n").expect("failed to write TeX source");
 
@@ -101,7 +102,6 @@ fn lint_paths_collects_tex_like_extensions_case_insensitively() {
 #[test]
 fn lint_paths_skip_style_files() {
     let root = unique_temp_dir("tekai-lint-skip-style");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     fs::write(root.join("paper.tex"), "Text \\(x\\).\n").expect("failed to write TeX source");
     fs::write(root.join("package.sty"), "Text $x$.\n").expect("failed to write style source");
 
@@ -115,7 +115,6 @@ fn lint_paths_skip_style_files() {
 #[test]
 fn preview_fixes_matches_writing_without_changing_sources() {
     let root = unique_temp_dir("tekai-lint-preview-fixes");
-    fs::create_dir_all(&root).unwrap();
     let source = root.join("paper.tex");
     let contents = "\\begin{proof}\n\tClaim $x$.\n\\end{proof}\n";
     fs::write(&source, contents).unwrap();
@@ -134,7 +133,6 @@ fn preview_fixes_matches_writing_without_changing_sources() {
 #[test]
 fn fix_paths_rewrites_safe_issues_and_skips_style_files() {
     let root = unique_temp_dir("tekai-lint-fix");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     let style = root.join("package.sty");
     fs::write(
@@ -168,7 +166,6 @@ fn fix_paths_rewrites_safe_issues_and_skips_style_files() {
 #[test]
 fn fix_paths_preserve_valid_brace_continuations_and_repair_excess_indent() {
     let root = unique_temp_dir("tekai-lint-fix-brace-indentation");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     let config = LintConfig {
         indent_size: 1,
@@ -207,7 +204,6 @@ fn fix_paths_preserve_valid_brace_continuations_and_repair_excess_indent() {
 #[test]
 fn fix_paths_leave_suppressed_math_unchanged() {
     let root = unique_temp_dir("tekai-lint-fix-suppressed");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     let contents = "Legacy $x$. % tekai-ignore-line math/inline-dollar\n";
     fs::write(&source, contents).expect("failed to write TeX source");
@@ -227,7 +223,6 @@ fn fix_paths_leave_suppressed_math_unchanged() {
 #[test]
 fn fix_paths_do_not_rewrite_structurally_invalid_math() {
     let root = unique_temp_dir("tekai-lint-fix-invalid-math");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     let contents = "Nested \\($x$\\).\n";
     fs::write(&source, contents).expect("failed to write TeX source");
@@ -247,7 +242,6 @@ fn fix_paths_do_not_rewrite_structurally_invalid_math() {
 #[test]
 fn fix_paths_preserve_tabs_inside_verbatim_content() {
     let root = unique_temp_dir("tekai-lint-fix-verbatim");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     let contents = "\\begin{verbatim}\n\tliteral tab\n\\end{verbatim}\n";
     fs::write(&source, contents).expect("failed to write TeX source");
@@ -267,7 +261,6 @@ fn fix_paths_preserve_tabs_inside_verbatim_content() {
 #[test]
 fn fix_paths_convert_space_indentation_to_tabs() {
     let root = unique_temp_dir("tekai-lint-fix-tab-indentation");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     fs::write(
         &source,
@@ -298,7 +291,6 @@ fn fix_paths_convert_space_indentation_to_tabs() {
 #[test]
 fn fix_paths_round_odd_space_indentation_to_tabs() {
     let root = unique_temp_dir("tekai-lint-fix-odd-tab-indentation");
-    fs::create_dir_all(&root).expect("failed to create temp directory");
     let source = root.join("paper.tex");
     fs::write(&source, "     manually aligned text\n").expect("failed to write TeX source");
     let config = LintConfig {
@@ -320,17 +312,4 @@ fn fix_paths_round_odd_space_indentation_to_tabs() {
     );
 
     let _ = fs::remove_dir_all(root);
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }

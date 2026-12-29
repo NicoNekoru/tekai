@@ -11,6 +11,7 @@ use notify::{Event, RecursiveMode, Watcher};
 
 use crate::compiler::{
     BibMode, BuildOptions, DraftPrepass, Engine, Runner, build, build_dependency_paths,
+    current_source_dependency_paths,
 };
 use crate::lint::{LintConfig, format_diagnostic, has_errors, lint_paths};
 
@@ -51,7 +52,14 @@ pub fn watch(options: WatchOptions) -> Result<()> {
     };
     let mut hot_preview = HotPreviewState::new(&options);
     eprintln!("watching {}", options.root.display());
-    let initial_build_ok = run_once(&options, LintScope::Full, "rebuild", None);
+    let mut lint_state = WatchLintState::default();
+    let initial_build_ok = run_once(
+        &options,
+        LintScope::Full(Vec::new()),
+        "rebuild",
+        None,
+        &mut lint_state,
+    );
     refresh_dependency_filter(&options, &mut filter, &mut watcher);
     if let Some(hot_preview) = &mut hot_preview {
         hot_preview.synchronize_paths(filter.dependency_paths.iter());
@@ -90,12 +98,13 @@ pub fn watch(options: WatchOptions) -> Result<()> {
         let build_ok = run_once(
             &options,
             if paths.contains(&filter.root) {
-                LintScope::Full
+                LintScope::Full(paths)
             } else {
                 LintScope::Changed(paths)
             },
             "rebuild",
             hot_preview.as_mut(),
+            &mut lint_state,
         );
         refresh_dependency_filter(&options, &mut filter, &mut watcher);
         if let Some(hot_preview) = &mut hot_preview {
@@ -121,25 +130,71 @@ pub fn watch(options: WatchOptions) -> Result<()> {
 
 #[derive(Debug, Clone)]
 enum LintScope {
-    Full,
+    Full(Vec<PathBuf>),
     Changed(Vec<PathBuf>),
 }
 
-fn run_once(
-    options: &WatchOptions,
-    lint_scope: LintScope,
-    label: &str,
-    hot_preview: Option<&mut HotPreviewState>,
-) -> bool {
-    eprintln!("--- tekai {label} {:?} ---", Instant::now());
-    if options.lint {
-        match lint_targets(options, &lint_scope).and_then(|targets| {
-            if targets.is_empty() {
-                Ok(Vec::new())
-            } else {
-                lint_paths(&targets, &options.lint_config)
-            }
-        }) {
+#[derive(Default)]
+struct WatchLintState {
+    retry_paths: Option<Vec<PathBuf>>,
+    source_paths: HashSet<PathBuf>,
+}
+
+impl WatchLintState {
+    fn current_sources(options: &WatchOptions) -> Option<HashSet<PathBuf>> {
+        Some(
+            current_source_dependency_paths(&options.main)
+                .ok()?
+                .iter()
+                .filter_map(|path| canonical_for_watch(path))
+                .collect(),
+        )
+    }
+
+    fn check(&mut self, options: &WatchOptions, scope: &LintScope) -> bool {
+        if !options.lint {
+            self.retry_paths = None;
+            self.source_paths.clear();
+            return true;
+        }
+        // Reconcile only on full scans/recovery, not every healthy body edit.
+        // Old build-state inputs cannot establish current source membership:
+        // they remain stale precisely while a lint failure prevents rebuilding.
+        let reconciled = self.retry_paths.is_some() || matches!(scope, LintScope::Full(_));
+        let mut current_sources = reconciled.then(|| Self::current_sources(options)).flatten();
+        // A changed-file success cannot clear errors in an unchanged file.
+        // Stay on full scans after any diagnostic or IO failure until clean.
+        let mut targets = lint_targets(options, scope);
+        if self.retry_paths.is_some() {
+            targets.push(options.root.clone());
+        }
+        // Watched dependencies may live outside the project root. Keep
+        // failed external paths in the retry scan until clean, removed from
+        // the discovered source graph, or deleted.
+        targets.extend(
+            self.retry_paths
+                .iter()
+                .flatten()
+                .filter(|path| path.try_exists().unwrap_or(true))
+                .cloned(),
+        );
+        if let Some(current) = &current_sources {
+            let root = canonical_for_watch(&options.root);
+            targets.retain(|path| {
+                root.as_ref().is_some_and(|root| path.starts_with(root))
+                    || !self.source_paths.contains(path)
+                    || current.contains(path)
+            });
+        }
+        targets.sort();
+        targets.dedup();
+        let result = if targets.is_empty() {
+            Ok(Vec::new())
+        } else {
+            lint_paths(&targets, &options.lint_config)
+        };
+        self.retry_paths = Some(targets);
+        let clean = match result {
             Ok(diagnostics) => {
                 for diagnostic in &diagnostics {
                     eprintln!("{}", format_diagnostic(diagnostic));
@@ -147,14 +202,44 @@ fn run_once(
                 if has_errors(&diagnostics) || (options.fail_on_warnings && !diagnostics.is_empty())
                 {
                     eprintln!("lint failed; build skipped");
-                    return false;
+                    false
+                } else {
+                    self.retry_paths = None;
+                    true
                 }
             }
             Err(error) => {
                 eprintln!("lint failed: {error:#}");
-                return false;
+                false
+            }
+        };
+        if !clean && !reconciled {
+            current_sources = Self::current_sources(options);
+        }
+        if let Some(current) = current_sources {
+            if clean {
+                self.source_paths = current;
+            } else {
+                // Remember previously discovered sources throughout recovery so
+                // stale/coalesced events cannot reintroduce a removed input.
+                // Recorder-only dependencies remain conservative retry targets.
+                self.source_paths.extend(current);
             }
         }
+        clean
+    }
+}
+
+fn run_once(
+    options: &WatchOptions,
+    lint_scope: LintScope,
+    label: &str,
+    hot_preview: Option<&mut HotPreviewState>,
+    lint_state: &mut WatchLintState,
+) -> bool {
+    eprintln!("--- tekai {label} {:?} ---", Instant::now());
+    if !lint_state.check(options, &lint_scope) {
+        return false;
     }
     if let (Some(hot_preview), LintScope::Changed(paths)) = (hot_preview, &lint_scope) {
         match hot_preview.run(options, paths, label) {
@@ -221,21 +306,21 @@ fn debounce_durations(hot_preview: bool) -> (Duration, Duration) {
     }
 }
 
-fn lint_targets(options: &WatchOptions, lint_scope: &LintScope) -> Result<Vec<PathBuf>> {
-    match lint_scope {
-        LintScope::Full => Ok(vec![options.root.clone()]),
-        LintScope::Changed(paths) => {
-            let mut targets = paths
-                .iter()
-                .filter(|path| has_lint_extension(path))
-                .filter(|path| path.exists())
-                .filter_map(|path| canonical_for_watch(path))
-                .collect::<Vec<_>>();
-            targets.sort();
-            targets.dedup();
-            Ok(targets)
-        }
-    }
+fn lint_targets(options: &WatchOptions, lint_scope: &LintScope) -> Vec<PathBuf> {
+    let (mut targets, paths) = match lint_scope {
+        LintScope::Full(paths) => (vec![options.root.clone()], paths),
+        LintScope::Changed(paths) => (Vec::new(), paths),
+    };
+    // A full-root event may be coalesced with changes outside the root. Keep
+    // those explicit paths rather than discarding them during the rescan.
+    targets.extend(
+        paths
+            .iter()
+            .filter(|path| has_lint_extension(path))
+            .filter(|path| path.try_exists().unwrap_or(true))
+            .filter_map(|path| canonical_for_watch(path)),
+    );
+    targets
 }
 
 fn debounced_relevant_paths(
@@ -339,9 +424,40 @@ enum HotPreviewOutcome {
 
 #[derive(Debug)]
 struct HotPreviewState {
-    snapshots: HashMap<PathBuf, String>,
+    snapshots: HashMap<PathBuf, SourceSnapshot>,
+    #[cfg(test)]
+    snapshot_reads: usize,
     static_document: Option<HotPreviewStaticDocument>,
     warmed: bool,
+}
+
+#[derive(Debug)]
+struct SourceSnapshot {
+    source: String,
+    stamp: Option<SnapshotStamp>,
+}
+
+impl SourceSnapshot {
+    fn cost(&self, path: &PathBuf) -> usize {
+        self.source.capacity() + path.capacity() + std::mem::size_of::<Self>() + 128
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SnapshotStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    identity: tekai_engine::file_identity::ChangeIdentity,
+}
+
+impl SnapshotStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
+        metadata.is_file().then_some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            identity: tekai_engine::file_identity::change_identity(metadata)?,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -373,6 +489,8 @@ impl HotPreviewState {
             && options.build_options.runner == Runner::Direct;
         preview_like.then(|| Self {
             snapshots: HashMap::new(),
+            #[cfg(test)]
+            snapshot_reads: 0,
             static_document: None,
             warmed: false,
         })
@@ -386,18 +504,34 @@ impl HotPreviewState {
             let Some(canonical) = canonical_for_watch(path) else {
                 continue;
             };
+            let metadata = fs::metadata(&canonical).ok();
+            let stamp = metadata.as_ref().and_then(SnapshotStamp::from_metadata);
+            if stamp.is_some()
+                && self
+                    .snapshots
+                    .get(&canonical)
+                    .is_some_and(|old| old.stamp == stamp)
+            {
+                continue;
+            }
             self.snapshots.remove(&canonical);
-            let Ok(file) = fs::File::open(&canonical) else {
+            let Ok(mut file) = fs::File::open(&canonical) else {
                 continue;
             };
             let Ok(metadata) = file.metadata() else {
                 continue;
             };
+            let stamp = SnapshotStamp::from_metadata(&metadata);
             if metadata.len() > HOT_PREVIEW_SNAPSHOT_FILE_BYTES {
                 continue;
             }
             let mut source = String::new();
+            #[cfg(test)]
+            {
+                self.snapshot_reads += 1;
+            }
             if file
+                .by_ref()
                 .take(HOT_PREVIEW_SNAPSHOT_FILE_BYTES + 1)
                 .read_to_string(&mut source)
                 .is_err()
@@ -405,7 +539,17 @@ impl HotPreviewState {
             {
                 continue;
             }
-            let cost = source.capacity() + canonical.capacity() + 128;
+            // Do not associate mixed bytes with a stable metadata receipt.
+            let after = file
+                .metadata()
+                .ok()
+                .as_ref()
+                .and_then(SnapshotStamp::from_metadata);
+            if stamp != after {
+                continue;
+            }
+            let snapshot = SourceSnapshot { source, stamp };
+            let cost = snapshot.cost(&canonical);
             if cost > HOT_PREVIEW_SNAPSHOT_BYTES {
                 continue;
             }
@@ -415,21 +559,21 @@ impl HotPreviewState {
                 let Some(largest) = self
                     .snapshots
                     .iter()
-                    .max_by_key(|(_, source)| source.capacity())
+                    .max_by_key(|(path, snapshot)| snapshot.cost(path))
                     .map(|(path, _)| path.clone())
                 else {
                     break;
                 };
                 self.snapshots.remove(&largest);
             }
-            self.snapshots.insert(canonical, source);
+            self.snapshots.insert(canonical, snapshot);
         }
     }
 
     fn snapshot_bytes(&self) -> usize {
         self.snapshots
             .iter()
-            .map(|(path, source)| source.capacity() + path.capacity() + 128)
+            .map(|(path, snapshot)| snapshot.cost(path))
             .sum()
     }
 
@@ -603,8 +747,8 @@ impl HotPreviewState {
             })?;
             let edit_offset = match self.snapshots.get(&canonical) {
                 // Duplicate notifications need the normal build/cache path, not an EOF snippet.
-                Some(previous) if previous == &source => return Ok(None),
-                Some(previous) => first_diff_offset(previous, &source),
+                Some(previous) if previous.source == source => return Ok(None),
+                Some(previous) => first_diff_offset(&previous.source, &source),
                 None => default_hot_preview_offset(&canonical, main, &source),
             };
             return Ok(Some(HotPreviewTarget {
@@ -1452,11 +1596,189 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lint_failures_survive_unrelated_edits_until_the_project_is_clean() {
+        for error in [false, true] {
+            let root = unique_temp_dir("tekai-watch-lint-retry");
+            fs::create_dir_all(&root).unwrap();
+            let main = root.join("main.tex");
+            let bad = root.join("bad.tex");
+            let clean = root.join("clean.tex");
+            let image = root.join("figure.png");
+            fs::write(&main, "Clean main.\n").unwrap();
+            fs::write(&bad, "$x$\n").unwrap();
+            fs::write(&clean, "Clean body.\n").unwrap();
+            fs::write(&image, "image").unwrap();
+            let mut options = watch_options(&main, &root);
+            options.fail_on_warnings = !error;
+            if error {
+                options
+                    .lint_config
+                    .rule_levels
+                    .insert("math/inline-dollar".into(), crate::lint::RuleLevel::Error);
+            }
+            let mut state = WatchLintState::default();
+            assert!(!state.check(&options, &LintScope::Full(Vec::new())));
+            for path in [&clean, &image] {
+                assert!(!state.check(&options, &LintScope::Changed(vec![path.clone()])));
+            }
+            fs::write(&bad, "\\(x\\)\n").unwrap();
+            assert!(state.check(&options, &LintScope::Changed(vec![bad.clone()])));
+            assert!(state.retry_paths.is_none());
+            // Healthy watches retain changed-file linting rather than silently
+            // turning every edit into a full scan.
+            fs::write(&bad, "$x$\n").unwrap();
+            assert!(state.check(&options, &LintScope::Changed(vec![clean])));
+            assert!(!state.check(&options, &LintScope::Changed(vec![bad.clone()])));
+            fs::remove_file(bad).unwrap();
+            assert!(state.check(&options, &LintScope::Full(Vec::new())));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn removing_an_external_source_clears_its_obsolete_lint_failure() {
+        let root = unique_temp_dir("tekai-watch-removed-external");
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let main = project.join("main.tex");
+        let external = root.join("external.tex");
+        fs::write(&main, "\\input{../external}\n").unwrap();
+        fs::write(&external, "Clean external.\n").unwrap();
+        let options = watch_options(&main, &project);
+        let mut state = WatchLintState::default();
+        assert!(state.check(&options, &LintScope::Full(Vec::new())));
+        assert!(
+            state
+                .source_paths
+                .contains(&external.canonicalize().unwrap()),
+            "{:?}",
+            state.source_paths
+        );
+        assert!(
+            !crate::compiler::tex_source_dependency_paths(&main)
+                .unwrap()
+                .contains(&external.canonicalize().unwrap()),
+            "read-only watch discovery must not expand formatter write targets"
+        );
+        fs::write(&external, "$x$\n").unwrap();
+        assert!(!state.check(&options, &LintScope::Changed(vec![external.clone()])));
+        // A discovery failure must retain the outstanding external diagnostic.
+        fs::write(&main, [0xff]).unwrap();
+        assert!(!state.check(&options, &LintScope::Changed(vec![main.clone()])));
+        fs::write(&main, "\\input{../external}\n").unwrap();
+        assert!(!state.check(&options, &LintScope::Changed(vec![main.clone()])));
+        fs::write(&main, "The external source is no longer included.\n").unwrap();
+        assert!(state.check(&options, &LintScope::Changed(vec![main, external.clone()])));
+        assert!(state.retry_paths.is_none());
+        assert_eq!(fs::read_to_string(external).unwrap(), "$x$\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lint_retries_io_failures_and_failed_external_dependencies() {
+        let root = unique_temp_dir("tekai-watch-external-lint-retry");
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let main = project.join("main.tex");
+        let external = root.join("external.tex");
+        fs::write(&main, "Clean main.\n").unwrap();
+        fs::write(&external, [0xff]).unwrap();
+        let options = watch_options(&main, &project);
+        let mut state = WatchLintState::default();
+        assert!(state.check(&options, &LintScope::Full(Vec::new())));
+        // An external file can first become dirty while a different failure
+        // has already forced full-root retries. Its event must not be lost.
+        fs::write(&main, "$x$\n").unwrap();
+        assert!(!state.check(&options, &LintScope::Full(Vec::new())));
+        fs::write(&external, "$y$\n").unwrap();
+        assert!(!state.check(
+            &options,
+            &LintScope::Full(vec![project.clone(), external.clone()])
+        ));
+        fs::write(&main, "Clean main.\n").unwrap();
+        assert!(!state.check(&options, &LintScope::Changed(vec![main.clone()])));
+        fs::write(&external, "Clean external.\n").unwrap();
+        assert!(state.check(&options, &LintScope::Changed(vec![external.clone()])));
+        fs::write(&external, [0xff]).unwrap();
+        assert!(!state.check(&options, &LintScope::Changed(vec![external.clone()])));
+        assert!(!state.check(&options, &LintScope::Changed(vec![main.clone()])));
+        fs::write(&external, "$x$\n").unwrap();
+        assert!(!state.check(&options, &LintScope::Changed(vec![main.clone()])));
+        fs::write(&external, "Clean external.\n").unwrap();
+        assert!(state.check(&options, &LintScope::Changed(vec![main.clone()])));
+        fs::write(&external, "$x$\n").unwrap();
+        assert!(!state.check(&options, &LintScope::Changed(vec![external.clone()])));
+        fs::remove_file(external).unwrap();
+        assert!(state.check(&options, &LintScope::Changed(vec![main])));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn snapshot_refresh_reads_only_changed_sources_and_tracks_file_identity() {
+        let root = unique_temp_dir("tekai-watch-snapshot-refresh");
+        fs::create_dir_all(&root).unwrap();
+        let mut paths = (0..64)
+            .map(|n| {
+                let path = root.join(format!("part-{n}.tex"));
+                fs::write(&path, "original\n").unwrap();
+                path.canonicalize().unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut state = target_test_state();
+        state.synchronize_paths(paths.iter());
+        assert_eq!(state.snapshot_reads, paths.len());
+        for _ in 0..8 {
+            state.synchronize_paths(paths.iter());
+        }
+        assert_eq!(state.snapshot_reads, paths.len());
+        let modified = fs::metadata(&paths[0]).unwrap().modified().unwrap();
+        fs::write(&paths[0], "modified\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&paths[0])
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        state.synchronize_paths(paths.iter());
+        assert_eq!(state.snapshot_reads, paths.len() + 1);
+        assert_eq!(state.snapshots[&paths[0]].source, "modified\n");
+        let replacement = root.join("replacement");
+        fs::write(&replacement, "replaced\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        fs::rename(replacement, &paths[0]).unwrap();
+        state.synchronize_paths(paths.iter());
+        assert_eq!(state.snapshot_reads, paths.len() + 2);
+        assert_eq!(state.snapshots[&paths[0]].source, "replaced\n");
+        // Missing identity receipts must not be treated as a cache hit.
+        state.snapshots.get_mut(&paths[0]).unwrap().stamp = None;
+        state.synchronize_paths(paths.iter());
+        assert_eq!(state.snapshot_reads, paths.len() + 3);
+        let removed = paths.pop().unwrap();
+        fs::remove_file(&removed).unwrap();
+        let added = root.join("added.tex");
+        fs::write(&added, "added\n").unwrap();
+        paths.push(added.canonicalize().unwrap());
+        state.synchronize_paths(paths.iter());
+        assert_eq!(state.snapshot_reads, paths.len() + 4);
+        assert!(!state.snapshots.contains_key(&removed));
+        assert_eq!(state.snapshots.len(), paths.len());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn snapshots_follow_active_dependencies_and_have_a_byte_budget() {
         let root = unique_temp_dir("tekai-watch-snapshot-budget");
         fs::create_dir_all(&root).unwrap();
         let mut state = HotPreviewState {
             snapshots: HashMap::new(),
+            #[cfg(test)]
+            snapshot_reads: 0,
             static_document: None,
             warmed: false,
         };
@@ -1752,8 +2074,7 @@ mod tests {
                 style.clone(),
                 figure.clone(),
             ]),
-        )
-        .expect("failed to resolve lint targets");
+        );
 
         assert_eq!(targets, vec![main.canonicalize().unwrap()]);
 
@@ -1775,8 +2096,7 @@ mod tests {
         let targets = lint_targets(
             &options,
             &LintScope::Changed(vec![bib.clone(), style.clone(), main.clone()]),
-        )
-        .expect("failed to resolve lint targets");
+        );
 
         assert_eq!(targets, vec![main.canonicalize().unwrap()]);
 
@@ -1793,8 +2113,7 @@ mod tests {
         fs::write(&bib, "\n").expect("failed to write bibliography");
 
         let options = watch_options(&main, &root);
-        let targets = lint_targets(&options, &LintScope::Changed(vec![bib]))
-            .expect("failed to resolve lint targets");
+        let targets = lint_targets(&options, &LintScope::Changed(vec![bib]));
 
         assert!(targets.is_empty(), "{targets:#?}");
 
@@ -2498,6 +2817,8 @@ printf 'deterministic fixture completed\n' > "$out/main.log"
     fn target_test_state() -> HotPreviewState {
         HotPreviewState {
             snapshots: HashMap::new(),
+            #[cfg(test)]
+            snapshot_reads: 0,
             static_document: None,
             warmed: false,
         }
@@ -2590,7 +2911,7 @@ printf 'deterministic fixture completed\n' > "$out/main.log"
         assert_eq!(target.edit_offset, after.find("After edit").unwrap());
         let snippet = hot_preview_snippet(&main, &target).unwrap().unwrap();
         assert!(snippet.contains("After edit."), "{snippet}");
-        assert_eq!(state.snapshots.get(&main).unwrap(), before);
+        assert_eq!(state.snapshots.get(&main).unwrap().source, before);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2662,7 +2983,7 @@ printf 'deterministic fixture completed\n' > "$out/main.log"
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(state.snapshots.get(&main).unwrap(), &after);
+        assert_eq!(state.snapshots.get(&main).unwrap().source, after);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2681,6 +3002,8 @@ printf 'deterministic fixture completed\n' > "$out/main.log"
         let main = main.canonicalize().unwrap();
         let mut state = HotPreviewState {
             snapshots: HashMap::new(),
+            #[cfg(test)]
+            snapshot_reads: 0,
             static_document: None,
             warmed: true,
         };

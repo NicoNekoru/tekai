@@ -1,5 +1,7 @@
+use super::unique_temp_dir;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tekai::compiler::{
     BibMode, BuildOptions, DraftPrepass, Engine, Runner, build, build_dependency_paths,
@@ -69,7 +71,6 @@ fn direct_runner_builds_and_caches_makeindex_output() {
     }
 
     let root = unique_temp_dir("tekai-index-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, INDEX_DOC).expect("failed to write test document");
@@ -113,7 +114,6 @@ fn direct_runner_ignores_stale_index_files_not_recorded_by_latest_tex_run() {
     }
 
     let root = unique_temp_dir("tekai-stale-index-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, INDEX_DOC).expect("failed to write indexed document");
@@ -154,7 +154,6 @@ fn direct_runner_uses_xindy_requested_by_imakeidx_log_command() {
     }
 
     let root = unique_temp_dir("tekai-imakeidx-xindy-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, IMAKEIDX_XINDY_DOC).expect("failed to write imakeidx xindy document");
@@ -188,7 +187,6 @@ fn direct_runner_uses_makeindex_style_requested_by_imakeidx_log_command() {
     }
 
     let root = unique_temp_dir("tekai-imakeidx-style-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let style = root.join("custom.ist");
     let out_dir = root.join("out");
@@ -245,7 +243,6 @@ fn direct_runner_splits_splitidx_raw_index_before_makeindex() {
     }
 
     let root = unique_temp_dir("tekai-splitidx-test");
-    fs::create_dir_all(&root).expect("failed to create test directory");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, SPLITIDX_DOC).expect("failed to write splitidx document");
@@ -346,17 +343,4 @@ fn tex_file_available(name: &str) -> bool {
         .output()
         .map(|output| output.status.success() && !output.stdout.is_empty())
         .unwrap_or(false)
-}
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let unique = format!(
-        "{}-{}-{}",
-        prefix,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
 }
