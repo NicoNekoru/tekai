@@ -213,6 +213,73 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  clean-paper-profile:
+    if: github.event_name == 'pull_request'
+    name: Clean LeJEPA profile
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Build the exact compiler
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          cargo build --locked --release --bin tekai --no-default-features
+      - name: Measure fresh outputs and profile separate TeX runs
+        env:
+          PYTHONPATH: tools
+        run: |
+          python3 -B - <<'PY'
+          from benchmark_runtime import Supervisor, isolated_environment
+          from contextlib import closing
+          import json, time, shutil, tempfile
+          from pathlib import Path
+          exe = Path("target/release/tekai").resolve()
+          with tempfile.TemporaryDirectory() as d:
+              root = Path(d).resolve()
+              with closing(Supervisor(root, 120, time.monotonic() + 500)) as timer:
+                  for i in range(5):
+                      run = root / str(i)
+                      run.mkdir()
+                      env = isolated_environment(run)
+                      env['TEKAI_ENGINE_CACHE'] = str(root / 'installed')
+                      src = shutil.copytree('examples/arXiv-2511.08544v3', run / 'src')
+                      cmd = [exe, 'build', 'main.tex', '--out-dir', run / 'out', '--force']
+                      if i == 4:
+                          res = timer.execute(cmd, src, dict(env, TEKAI_ENGINE_PROFILE='1'))
+                          print(res['stderr_tail'])
+                      else:
+                          res = timer.execute(cmd+['--report-json'], src, env)
+                          print("LeJEPA", i, res['seconds'], res['stdout'], flush=True)
+          PY
+      - name: Sample a separate worker during clean compilation
+        run: |
+          work="$(mktemp -d)"
+          export TEKAI_TEXMF_MODE=bundled TEKAI_ENGINE_CACHE="$work/engine"
+          export TEKAI_FORMAT_CACHE="$work/fmt" TEKAI_BIBTEX_CACHE="$work/bib" TEKAI_AUX_CACHE="$work/aux"
+          target/release/tekai build examples/arXiv-2511.08544v3/main.tex --out-dir "$work/out" --force --report-json &
+          parent=$!
+          last=''
+          while kill -0 "$parent" 2>/dev/null; do
+            for pid in $(pgrep -P "$parent" -f '__tekai-engine-worker' || true); do
+              if [[ "$pid" != "$last" ]]; then
+                last="$pid"
+                sample "$pid" 1 1 -file "$work/sample-$pid.txt" >/dev/null 2>&1 || true
+              fi
+            done
+            sleep 0.04
+          done
+          wait "$parent"
+          for file in "$work"/sample-*.txt; do
+            [[ -s "$file" ]] || continue
+            grep -A27 'Sort by top of stack' "$file" || true
+          done
+
   runtime:
     name: Runtime diagnostics (${{ matrix.os }})
     needs: [runner-tests, revisions]
