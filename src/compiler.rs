@@ -480,23 +480,40 @@ impl BuildGeneration {
         })
     }
 
+    // Both a successful pass and a failed pass can install previously
+    // unused packages. Only an exact publication receipt explains a new
+    // file identity. Editing or replacing that package invalidates it.
+    fn input_changed_since_start(
+        &self,
+        path: &Path,
+        identity: tekai_engine::file_identity::ChangeIdentity,
+    ) -> bool {
+        let (_, _, seconds, nanos) = identity;
+        let changed_ns = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+        changed_ns < 0
+            || (changed_ns as u128 >= self.started_ns
+                && !tekai_engine::runtime::published_input(path, identity))
+    }
+
     fn source_edited_since_start(&self, main: &Path) -> Option<String> {
+        let edited = |path: &Path| {
+            // Replacing a file by name can leave a moment without it.
+            file_metadata_fingerprint(path).is_ok_and(|metadata| {
+                metadata.is_none_or(|metadata| {
+                    metadata
+                        .identity
+                        .is_some_and(|identity| self.input_changed_since_start(path, identity))
+                })
+            })
+        };
+        // A missing or changed root can make the dependency walk fail.
+        if edited(main) {
+            return Some(main.display().to_string());
+        }
         source_seed_dependency_paths(main)
             .ok()?
             .into_iter()
-            .chain([main.to_path_buf()])
-            .find(|path| {
-                // Replacing a file by name can leave a moment without it.
-                file_metadata_fingerprint(path).is_ok_and(|metadata| {
-                    metadata.is_none_or(|metadata| {
-                        metadata.identity.is_some_and(|(_, _, seconds, nanos)| {
-                            let changed_ns =
-                                i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
-                            changed_ns >= self.started_ns as i128
-                        })
-                    })
-                })
-            })
+            .find(|path| path != main && edited(path))
             .map(|path| path.display().to_string())
     }
 
@@ -539,15 +556,14 @@ impl BuildGeneration {
             if is_owned_generated_format(path, &self.owned_format_directories) {
                 continue;
             }
-            let Some((_, _, seconds, nanos)) = metadata.identity else {
+            let Some(identity) = metadata.identity else {
                 // Without a reliable change timestamp, bytes observed after
                 // the engine exits cannot prove what the engine consumed;
                 // publication declines these generations rather than failing
                 // an otherwise successful uncached build.
                 continue;
             };
-            let changed_ns = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
-            if changed_ns < 0 || changed_ns as u128 >= self.started_ns {
+            if self.input_changed_since_start(path, identity) {
                 return Ok(Some(input.path.clone()));
             }
         }
@@ -592,7 +608,7 @@ impl BuildGeneration {
 }
 
 fn generated_lookup_roots(doc_dir: &Path, out_dir: &Path, main: &Path) -> Result<Vec<PathBuf>> {
-    let bundle = tekai_engine::runtime::texmf_root()?;
+    let bundle = tekai_engine::runtime::input_root()?;
     let mut roots = [
         Some(out_dir.to_path_buf()),
         Some(build_ownership_directory()?),
@@ -4318,7 +4334,7 @@ fn source_seed_dependency_is_recursable(
 ) -> bool {
     // The runtime cache may live inside the project. Its packages are build
     // inputs, never project sources to lint or rewrite with check --fix.
-    if tekai_engine::runtime::texmf_root().is_ok_and(|root| path.starts_with(root)) {
+    if tekai_engine::runtime::input_root().is_ok_and(|root| path.starts_with(root)) {
         return false;
     }
     path_extension_is_any(

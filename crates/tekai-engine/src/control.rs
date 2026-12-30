@@ -100,24 +100,30 @@ fn take_request() -> bool {
             return false;
         }
         // SAFETY: the private guard borrows this pinned thread-confined owner.
-        unsafe { &*pointer }
-            .interrupt
-            .0
-            .swap(false, Ordering::AcqRel)
+        let session = unsafe { &*pointer };
+        let flag = &session.interrupt.0;
+        // Avoid a write on every empty poll. A request arriving after a
+        // negative load stays set for the next poll. Only the swap consumes it.
+        flag.load(Ordering::Acquire) && flag.swap(false, Ordering::AcqRel)
     })
 }
 
 pub(crate) unsafe fn interrupted() -> bool {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+    unsafe { interrupted_with_state(crate::generated::pdftexextra::state()) }
+}
 
+/// # Safety
+/// The pointer must belong to the calling thread's active invocation.
+pub(crate) unsafe fn interrupted_with_state(
+    state: *mut crate::generated::pdftexextra::State,
+) -> bool {
     // SAFETY: engine callers execute within the core state's exclusive scope.
     // The other thread only writes the AtomicBool, never this ordinary field.
     unsafe {
         if take_request() {
-            (*__tekai_state_generated_pdftexextra).interrupt = 1;
+            (*state).interrupt = 1;
         }
-        (*__tekai_state_generated_pdftexextra).interrupt != 0
+        (*state).interrupt != 0
     }
 }
 

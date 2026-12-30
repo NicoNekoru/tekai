@@ -60,31 +60,22 @@ pub(super) fn all_fresh(inputs: &[FileFingerprint]) -> Option<Reverified> {
             .map_or(1, usize::from)
             .min(MAX_WORKERS)
     };
-    if workers == 1 {
-        return observe_all(inputs, &independent, &AtomicBool::new(false));
-    }
     let stop = AtomicBool::new(false);
-    // Neighbouring inputs share directories and size. Interleave them so one
-    // worker does not receive every large figure that needs its bytes verified.
-    let shares = (0..workers)
-        .map(|worker| {
-            independent
-                .iter()
-                .copied()
-                .skip(worker)
-                .step_by(workers)
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let (own, others) = shares.split_first()?;
+    if workers == 1 {
+        return observe_all(inputs, independent.into_iter(), &stop);
+    }
+    // Interleave large figures across workers without copying the index list.
+    let share = |worker| independent.iter().copied().skip(worker).step_by(workers);
     thread::scope(|scope| {
-        let handles = others
-            .iter()
-            .map(|share| {
-                thread::Builder::new().spawn_scoped(scope, || observe_all(inputs, share, &stop))
+        let handles = (1..workers)
+            .map(|worker| {
+                let indexes = share(worker);
+                let stop = &stop;
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || observe_all(inputs, indexes, stop))
             })
             .collect::<Vec<_>>();
-        let mut reverified = observe_all(inputs, own, &stop);
+        let mut reverified = observe_all(inputs, share(0), &stop);
         for handle in handles {
             // A worker that could not start or finish leaves its share unproven.
             let share = handle.ok().and_then(|handle| handle.join().ok()).flatten();
@@ -99,11 +90,11 @@ pub(super) fn all_fresh(inputs: &[FileFingerprint]) -> Option<Reverified> {
 
 fn observe_all(
     inputs: &[FileFingerprint],
-    indexes: &[usize],
+    indexes: impl Iterator<Item = usize>,
     stop: &AtomicBool,
 ) -> Option<Reverified> {
     let mut reverified = Vec::new();
-    for &index in indexes {
+    for index in indexes {
         if stop.load(Ordering::Relaxed) {
             return None;
         }
@@ -154,11 +145,14 @@ fn observe(input: &FileFingerprint) -> Observation {
 /// Keep only metadata old enough to outlive this process. The rest is valid
 /// for the current build, whose own generation check covers later edits.
 pub(super) fn settled(mut reverified: Reverified) -> Reverified {
-    reverified.retain(|(_, metadata)| is_settled(*metadata));
+    if !reverified.is_empty() {
+        let now = SystemTime::now();
+        reverified.retain(|(_, metadata)| is_settled(*metadata, now));
+    }
     reverified
 }
 
-fn is_settled(metadata: FileMetadataFingerprint) -> bool {
+fn is_settled(metadata: FileMetadataFingerprint, now: SystemTime) -> bool {
     let Some((_, _, seconds, nanos)) = metadata.identity else {
         return false;
     };
@@ -167,7 +161,7 @@ fn is_settled(metadata: FileMetadataFingerprint) -> bool {
     };
     UNIX_EPOCH
         .checked_add(Duration::new(seconds, nanos))
-        .and_then(|changed| SystemTime::now().duration_since(changed).ok())
+        .and_then(|changed| now.duration_since(changed).ok())
         .is_some_and(|age| age >= SETTLED_AGE)
 }
 
@@ -202,8 +196,16 @@ fn files_are_absent(directory: &Path, names: &[&str]) -> bool {
     let Some(present) = present else {
         return names.iter().all(|name| absent(name));
     };
-    names.iter().all(|name| {
-        (name.is_ascii() && !present.contains(&name.to_ascii_lowercase())) || absent(name)
+    names.iter().all(|&name| {
+        if !name.is_ascii() {
+            return absent(name);
+        }
+        let possible = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            present.contains(&name.to_ascii_lowercase())
+        } else {
+            present.contains(name)
+        };
+        !possible || absent(name)
     })
 }
 
@@ -213,11 +215,12 @@ fn files_are_absent(directory: &Path, names: &[&str]) -> bool {
 fn listed_names(entries: fs::ReadDir, limit: usize) -> Option<HashSet<String>> {
     let mut names = HashSet::new();
     for entry in entries {
-        let name = entry.ok()?.file_name().into_string().ok()?;
+        let mut name = entry.ok()?.file_name().into_string().ok()?;
         if names.len() >= limit || !name.is_ascii() {
             return None;
         }
-        names.insert(name.to_ascii_lowercase());
+        name.make_ascii_lowercase();
+        names.insert(name);
     }
     Some(names)
 }
@@ -332,6 +335,23 @@ mod tests {
             fs::write(&path, original).unwrap();
             assert!(all_fresh(&inputs).is_some(), "restored {index}");
         }
+    }
+
+    #[test]
+    fn interleaved_checks_return_each_original_input_index_once() {
+        let fixture = Fixture::new("interleaved");
+        let original = fixture.file("same.tex", "before");
+        let mut inputs = vec![original; PARALLEL_THRESHOLD + 3];
+        for input in &mut inputs {
+            input.metadata.as_mut().unwrap().identity = None;
+        }
+        let mut mixed = fixture.absent("build", LISTING_THRESHOLD);
+        let offset = mixed.len();
+        mixed.extend(inputs);
+        let mut observed = all_fresh(&mixed).unwrap();
+        observed.sort_unstable_by_key(|(index, _)| *index);
+        let indexes = observed.iter().map(|(index, _)| *index);
+        assert!(indexes.eq(offset..mixed.len()));
     }
 
     #[test]

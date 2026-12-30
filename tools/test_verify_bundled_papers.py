@@ -11,6 +11,38 @@ from unittest.mock import Mock, call, patch
 import verify_bundled_papers as parity
 
 
+class IndependentReferenceTests(unittest.TestCase):
+    def make_bundle(self, root, first='texmf-dist/tex/article.cls'):
+        digest = parity.hashlib.sha256()
+        for filename, name in [('texmf.tar.gz', first),
+                               ('font-outlines.tar.gz', 'texmf-dist/fonts/font.pfb')]:
+            archive = root / filename
+            with parity.tarfile.open(archive, 'w:gz') as stream:
+                info = parity.tarfile.TarInfo(name)
+                info.size = 4
+                stream.addfile(info, parity.io.BytesIO(b'test'))
+            digest.update(archive.read_bytes())
+        return digest.hexdigest()
+
+    def test_reference_contains_packages_and_fonts_even_before_candidate_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(parity.bundle, 'DEST', root):
+                tree = parity.reference_tree(root, self.make_bundle(root))
+            self.assertEqual((tree / 'tex/article.cls').read_bytes(), b'test')
+            self.assertEqual((tree / 'fonts/font.pfb').read_bytes(), b'test')
+
+    def test_rejects_wrong_bundle_and_traversal(self):
+        for mismatch in (False, True):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                digest = self.make_bundle(root, 'texmf-dist/../../outside')
+                reason = 'checksum mismatch' if mismatch else 'Unexpected file'
+                with patch.object(parity.bundle, 'DEST', root), self.assertRaisesRegex(ValueError, reason):
+                    parity.reference_tree(root, 'invalid' if mismatch else digest)
+                self.assertFalse((root / 'outside').exists())
+
+
 class RuntimeCacheIdentityTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="tekai-parity-cache-test-")

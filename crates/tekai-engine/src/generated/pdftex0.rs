@@ -3059,9 +3059,13 @@ pub unsafe fn runaway() {
     }
 }
 pub unsafe fn getavail() -> halfword {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+    let state = unsafe { crate::generated::pdftexextra::state() };
+    unsafe { getavail_with_state(state) }
+}
 
+unsafe fn getavail_with_state(
+    __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
+) -> halfword {
     let mut Result: halfword = 0;
     let mut mem: *mut memoryword = (*__tekai_state_generated_pdftexextra).zmem;
     let mut p: halfword = 0;
@@ -3096,10 +3100,15 @@ pub unsafe fn getavail() -> halfword {
     Result = p;
     return Result;
 }
-pub unsafe fn zflushlist(mut p: halfword) {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+pub unsafe fn zflushlist(p: halfword) {
+    let state = unsafe { crate::generated::pdftexextra::state() };
+    unsafe { zflushlist_with_state(state, p) }
+}
 
+unsafe fn zflushlist_with_state(
+    __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
+    mut p: halfword,
+) {
     let mut mem: *mut memoryword = (*__tekai_state_generated_pdftexextra).zmem;
     let mut q: halfword = 0;
     let mut r: halfword = 0;
@@ -7428,15 +7437,20 @@ pub unsafe fn zshowbox(mut p: halfword) {
     zshownodelist(p);
     println();
 }
-pub unsafe fn zdeletetokenref(mut p: halfword) {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+pub unsafe fn zdeletetokenref(p: halfword) {
+    let state = unsafe { crate::generated::pdftexextra::state() };
+    unsafe { zdeletetokenref_with_state(state, p) }
+}
 
+unsafe fn zdeletetokenref_with_state(
+    __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
+    mut p: halfword,
+) {
     let mut mem: *mut memoryword = (*__tekai_state_generated_pdftexextra).zmem;
     if (*mem.offset(p as isize)).hh.v.LH as ::core::ffi::c_long
         == -(268435455 as ::core::ffi::c_long)
     {
-        zflushlist(p);
+        zflushlist_with_state(__tekai_state_generated_pdftexextra, p);
     } else {
         let ref mut fresh31 = (*mem.offset(p as isize)).hh.v.LH;
         *fresh31 -= 1;
@@ -13689,10 +13703,16 @@ pub unsafe fn showcontext() {
         .inputstack
         .offset((*__tekai_state_generated_pdftexextra).inputptr as isize);
 }
-pub unsafe fn zbegintokenlist(mut p: halfword, mut t: quarterword) {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+pub unsafe fn zbegintokenlist(p: halfword, t: quarterword) {
+    let state = unsafe { crate::generated::pdftexextra::state() };
+    unsafe { zbegintokenlist_with_state(state, p, t) }
+}
 
+unsafe fn zbegintokenlist_with_state(
+    __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
+    mut p: halfword,
+    mut t: quarterword,
+) {
     let mut mem: *mut memoryword = (*__tekai_state_generated_pdftexextra).zmem;
     let mut eqtb: *mut memoryword = (*__tekai_state_generated_pdftexextra).zeqtb;
     if (*__tekai_state_generated_pdftexextra).inputptr
@@ -13754,17 +13774,25 @@ pub unsafe fn zbegintokenlist(mut p: halfword, mut t: quarterword) {
     };
 }
 pub unsafe fn endtokenlist() {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+    let state = unsafe { crate::generated::pdftexextra::state() };
+    unsafe { endtokenlist_with_state(state) }
+}
 
+unsafe fn endtokenlist_with_state(
+    __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
+) {
     let index = (*__tekai_state_generated_pdftexextra).curinput.indexfield as ::core::ffi::c_int;
     if index >= 5 as ::core::ffi::c_int {
-        zdeletetokenref((*__tekai_state_generated_pdftexextra).curinput.startfield);
+        zdeletetokenref_with_state(
+            __tekai_state_generated_pdftexextra,
+            (*__tekai_state_generated_pdftexextra).curinput.startfield,
+        );
         if index == 5 as ::core::ffi::c_int {
             let limit = (*__tekai_state_generated_pdftexextra).curinput.limitfield;
             while (*__tekai_state_generated_pdftexextra).paramptr > limit {
                 (*__tekai_state_generated_pdftexextra).paramptr -= 1;
-                zflushlist(
+                zflushlist_with_state(
+                    __tekai_state_generated_pdftexextra,
                     *(*__tekai_state_generated_pdftexextra)
                         .paramstack
                         .offset((*__tekai_state_generated_pdftexextra).paramptr as isize),
@@ -13776,7 +13804,10 @@ pub unsafe fn endtokenlist() {
             zfatalerror(688 as ::core::ffi::c_int);
         }
     } else if index >= 3 as ::core::ffi::c_int {
-        zflushlist((*__tekai_state_generated_pdftexextra).curinput.startfield);
+        zflushlist_with_state(
+            __tekai_state_generated_pdftexextra,
+            (*__tekai_state_generated_pdftexextra).curinput.startfield,
+        );
     } else if index == 1 as ::core::ffi::c_int {
         if (*__tekai_state_generated_pdftexextra).alignstate as ::core::ffi::c_long
             > 500000 as ::core::ffi::c_long
@@ -13790,14 +13821,18 @@ pub unsafe fn endtokenlist() {
     (*__tekai_state_generated_pdftexextra).curinput = *(*__tekai_state_generated_pdftexextra)
         .inputstack
         .offset((*__tekai_state_generated_pdftexextra).inputptr as isize);
-    if crate::control::interrupted() {
+    if crate::control::interrupted_with_state(__tekai_state_generated_pdftexextra) {
         pauseforinstructions();
     }
 }
 pub unsafe fn backinput() {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+    let state = unsafe { crate::generated::pdftexextra::state() };
+    unsafe { backinput_with_state(state) }
+}
 
+unsafe fn backinput_with_state(
+    __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
+) {
     let mut mem: *mut memoryword = (*__tekai_state_generated_pdftexextra).zmem;
     let mut p: halfword = 0;
     while (*__tekai_state_generated_pdftexextra).curinput.locfield as ::core::ffi::c_long
@@ -13807,9 +13842,9 @@ pub unsafe fn backinput() {
         && (*__tekai_state_generated_pdftexextra).curinput.indexfield as ::core::ffi::c_int
             != 6 as ::core::ffi::c_int
     {
-        endtokenlist();
+        endtokenlist_with_state(__tekai_state_generated_pdftexextra);
     }
-    p = getavail();
+    p = getavail_with_state(__tekai_state_generated_pdftexextra);
     (*mem.offset(p as isize)).hh.v.LH = (*__tekai_state_generated_pdftexextra).curtok;
     if (*__tekai_state_generated_pdftexextra).curtok < 768 as ::core::ffi::c_int {
         if (*__tekai_state_generated_pdftexextra).curtok < 512 as ::core::ffi::c_int {
@@ -14332,7 +14367,60 @@ pub unsafe fn getnext() {
 /// # Safety
 /// The pointer must be this thread's live pdftexextra state. The caller must
 /// remain inside its owner scope, and the pointer must not escape that scope.
-unsafe fn getnext_with_state(
+unsafe fn getnext_with_state(state: *mut crate::generated::pdftexextra::State) {
+    // Most macro expansion reads an already tokenized list. Keep ordinary
+    // tokens out of the much larger file scanner. On a special token, leave
+    // the cursor on that token so the full scanner sees its original input.
+    while (*state).curinput.statefield == 0 {
+        (*state).curcs = 0;
+        let loc = (*state).curinput.locfield;
+        if loc == -268435455 {
+            endtokenlist_with_state(state);
+            continue;
+        }
+        let node = (*state).zmem.offset(loc as isize);
+        let token = (*node).hh.v.LH;
+        if token >= 4095 {
+            let cs = token - 4095;
+            let meaning = (*state).zeqtb.offset(cs as isize);
+            let command = (*meaning).hh.u.B0 as eightbits;
+            // Outer control sequences, noexpand, multibyte writes and
+            // alignment delimiters need the full scanner's checks.
+            if command >= 116 || matches!(command, 4 | 5) || (*state).writenoexpanding != 0 {
+                break;
+            }
+            (*state).curcs = cs;
+            (*state).curcmd = command;
+            (*state).curchr = (*meaning).hh.v.RH;
+        } else {
+            let command = (token / 256) as eightbits;
+            match command {
+                1 => (*state).alignstate += 1,
+                2 => (*state).alignstate -= 1,
+                4 => break,
+                5 => {
+                    // Consume the reference before saving its input frame.
+                    (*state).curinput.locfield = (*node).hh.v.RH;
+                    (*state).curcmd = command;
+                    (*state).curchr = token % 256;
+                    let slot = (*state).curinput.limitfield + (*state).curchr - 1;
+                    let argument = *(*state).paramstack.offset(slot as isize);
+                    zbegintokenlist_with_state(state, argument, 0);
+                    continue;
+                }
+                _ => {}
+            }
+            (*state).curcmd = command;
+            (*state).curchr = token % 256;
+        }
+        (*state).curinput.locfield = (*node).hh.v.RH;
+        return;
+    }
+    getnext_full(state);
+}
+
+#[inline(never)]
+unsafe fn getnext_full(
     __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
 ) {
     let mut current_block: u64;
@@ -14353,26 +14441,6 @@ unsafe fn getnext_with_state(
         (*eqtb.offset(29338 as ::core::ffi::c_int as isize)).u.CINT > 0 as ::core::ffi::c_int;
     '_lab20: loop {
         (*__tekai_state_generated_pdftexextra).curcs = 0 as ::core::ffi::c_int as halfword;
-        if (*__tekai_state_generated_pdftexextra).curinput.statefield as ::core::ffi::c_int
-            == 0 as ::core::ffi::c_int
-            && (*__tekai_state_generated_pdftexextra).curinput.locfield as ::core::ffi::c_long
-                != -(268435455 as ::core::ffi::c_long)
-        {
-            let loc_mem =
-                mem.offset((*__tekai_state_generated_pdftexextra).curinput.locfield as isize);
-            let token = (*loc_mem).hh.v.LH;
-            if token < 4095 as ::core::ffi::c_int {
-                let command =
-                    (token as ::core::ffi::c_int / 256 as ::core::ffi::c_int) as eightbits;
-                if !matches!(command as ::core::ffi::c_int, 1 | 2 | 4 | 5) {
-                    (*__tekai_state_generated_pdftexextra).curinput.locfield = (*loc_mem).hh.v.RH;
-                    (*__tekai_state_generated_pdftexextra).curcmd = command;
-                    (*__tekai_state_generated_pdftexextra).curchr =
-                        (token as ::core::ffi::c_int % 256 as ::core::ffi::c_int) as halfword;
-                    break;
-                }
-            }
-        }
         if (*__tekai_state_generated_pdftexextra).curinput.statefield as ::core::ffi::c_int
             != 0 as ::core::ffi::c_int
         {
@@ -14721,7 +14789,8 @@ unsafe fn getnext_with_state(
                                         (*__tekai_state_generated_pdftexextra).curinput.indexfield
                                             as isize,
                                     ) = true_0 as boolean;
-                                    zbegintokenlist(
+                                    zbegintokenlist_with_state(
+                                        __tekai_state_generated_pdftexextra,
                                         (*eqtb.offset(27172 as ::core::ffi::c_int as isize))
                                             .hh
                                             .v
@@ -14758,7 +14827,8 @@ unsafe fn getnext_with_state(
                                     (*__tekai_state_generated_pdftexextra).curinput.indexfield
                                         as isize,
                                 ) = true_0 as boolean;
-                                zbegintokenlist(
+                                zbegintokenlist_with_state(
+                                    __tekai_state_generated_pdftexextra,
                                     (*eqtb.offset(27172 as ::core::ffi::c_int as isize)).hh.v.RH,
                                     19 as ::core::ffi::c_int as quarterword,
                                 );
@@ -15581,7 +15651,8 @@ unsafe fn getnext_with_state(
                         current_block = 194101398698150272;
                         match current_block {
                             6226880432621243913 => {
-                                zbegintokenlist(
+                                zbegintokenlist_with_state(
+                                    __tekai_state_generated_pdftexextra,
                                     *(*__tekai_state_generated_pdftexextra).paramstack.offset(
                                         ((*__tekai_state_generated_pdftexextra).curinput.limitfield
                                             as ::core::ffi::c_int
@@ -15606,7 +15677,8 @@ unsafe fn getnext_with_state(
                         current_block = 10381852683870522760;
                         match current_block {
                             6226880432621243913 => {
-                                zbegintokenlist(
+                                zbegintokenlist_with_state(
+                                    __tekai_state_generated_pdftexextra,
                                     *(*__tekai_state_generated_pdftexextra).paramstack.offset(
                                         ((*__tekai_state_generated_pdftexextra).curinput.limitfield
                                             as ::core::ffi::c_int
@@ -15631,7 +15703,8 @@ unsafe fn getnext_with_state(
                         current_block = 6226880432621243913;
                         match current_block {
                             6226880432621243913 => {
-                                zbegintokenlist(
+                                zbegintokenlist_with_state(
+                                    __tekai_state_generated_pdftexextra,
                                     *(*__tekai_state_generated_pdftexextra).paramstack.offset(
                                         ((*__tekai_state_generated_pdftexextra).curinput.limitfield
                                             as ::core::ffi::c_int
@@ -15656,7 +15729,7 @@ unsafe fn getnext_with_state(
                 }
             }
         } else {
-            endtokenlist();
+            endtokenlist_with_state(__tekai_state_generated_pdftexextra);
             continue;
         }
         if !((*__tekai_state_generated_pdftexextra).curcmd as ::core::ffi::c_int
@@ -15696,13 +15769,15 @@ unsafe fn getnext_with_state(
         if (*__tekai_state_generated_pdftexextra).curcmd as ::core::ffi::c_int
             == 63 as ::core::ffi::c_int
         {
-            zbegintokenlist(
+            zbegintokenlist_with_state(
+                __tekai_state_generated_pdftexextra,
                 (*__tekai_state_generated_pdftexextra).memtop as ::core::ffi::c_int
                     - 10 as ::core::ffi::c_int,
                 2 as ::core::ffi::c_int as quarterword,
             );
         } else {
-            zbegintokenlist(
+            zbegintokenlist_with_state(
+                __tekai_state_generated_pdftexextra,
                 (*mem.offset(
                     ((*__tekai_state_generated_pdftexextra).curalign as ::core::ffi::c_int
                         + 2 as ::core::ffi::c_int) as isize,
@@ -15771,9 +15846,13 @@ pub unsafe fn firmuptheline() {
     }
 }
 pub unsafe fn gettoken() {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+    let state = unsafe { crate::generated::pdftexextra::state() };
+    unsafe { gettoken_with_state(state) }
+}
 
+unsafe fn gettoken_with_state(
+    __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
+) {
     (*__tekai_state_generated_pdftexextra).nonewcontrolsequence = false_0 as boolean;
     getnext_with_state(__tekai_state_generated_pdftexextra);
     (*__tekai_state_generated_pdftexextra).nonewcontrolsequence = true_0 as boolean;
@@ -15786,10 +15865,79 @@ pub unsafe fn gettoken() {
             4095 as halfword + (*__tekai_state_generated_pdftexextra).curcs;
     };
 }
-pub unsafe fn macrocall() {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+/// Move an ordinary run of unexpanded argument tokens to the argument list.
+/// A free-list prefix already has the same links that repeated getavail calls
+/// would construct. Preserve those links, rewriting just the two endpoints.
+///
+/// # Safety
+/// The state is the current invocation. As in macrocall, the live input list,
+/// argument tail and free list must be disjoint. The caller handles grouping,
+/// delimiter matches, input transitions and all exceptional tokens.
+#[inline]
+unsafe fn collect_argument_run(
+    state: *mut crate::generated::pdftexextra::State,
+    tail: halfword,
+    delimiter: halfword,
+) -> (halfword, halfword) {
+    const NULL: halfword = -268435455;
+    if (*state).curinput.statefield != 0 || (*state).writenoexpanding != 0 {
+        return (tail, 0);
+    }
+    let mem = (*state).zmem;
+    let mut input = (*state).curinput.locfield;
+    let mut free = (*state).avail;
+    let mut last = tail;
+    let mut count = 0;
+    let mut meaning = (0, 0, 0);
+    while input != NULL && free != NULL {
+        let node = mem.offset(input as isize);
+        let token = (*node).hh.v.LH;
+        if token == delimiter || token == (*state).partoken {
+            break;
+        }
+        if token > 4095 {
+            let cs = token - 4095;
+            let entry = (*state).zeqtb.offset(cs as isize);
+            let cmd = (*entry).hh.u.B0 as eightbits;
+            if cmd >= 116 || matches!(cmd, 4 | 5) {
+                break;
+            }
+            meaning = (cs, cmd, (*entry).hh.v.RH);
+        } else if matches!(token, 768..=1023 | 1536..=4094) {
+            meaning = (0, (token / 256) as eightbits, token % 256);
+        } else {
+            break;
+        }
+        let target = mem.offset(free as isize);
+        (*target).hh.v.LH = token;
+        last = free;
+        free = (*target).hh.v.RH;
+        input = (*node).hh.v.RH;
+        count += 1;
+    }
+    if count != 0 {
+        (*mem.offset(tail as isize)).hh.v.RH = (*state).avail;
+        (*mem.offset(last as isize)).hh.v.RH = NULL;
+        (*state).avail = free;
+        (*state).dynused += count;
+        (*state).curinput.locfield = input;
+        (*state).nonewcontrolsequence = true_0 as boolean;
+        (*state).curcs = meaning.0;
+        (*state).curcmd = meaning.1;
+        (*state).curchr = meaning.2;
+        (*state).curtok = (*mem.offset(last as isize)).hh.v.LH;
+    }
+    (last, count)
+}
 
+pub unsafe fn macrocall() {
+    let state = unsafe { crate::generated::pdftexextra::state() };
+    unsafe { macrocall_with_state(state) }
+}
+
+unsafe fn macrocall_with_state(
+    __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
+) {
     let mut current_block: u64;
     let mut mem: *mut memoryword = (*__tekai_state_generated_pdftexextra).zmem;
     let mut eqtb: *mut memoryword = (*__tekai_state_generated_pdftexextra).zeqtb;
@@ -15882,7 +16030,18 @@ pub unsafe fn macrocall() {
                 m = 0 as ::core::ffi::c_int as halfword;
             }
             '_lab22: loop {
-                gettoken();
+                // Only a delimited argument with no partial delimiter match
+                // can consume multiple top-level tokens here.
+                if s == r && s != -268435455 {
+                    let delimiter = (*mem.offset(r as isize)).hh.v.LH;
+                    if !(3328..=3584).contains(&delimiter) {
+                        let (tail, copied) =
+                            collect_argument_run(__tekai_state_generated_pdftexextra, p, delimiter);
+                        p = tail;
+                        m += copied;
+                    }
+                }
+                gettoken_with_state(__tekai_state_generated_pdftexextra);
                 if (*__tekai_state_generated_pdftexextra).curtok
                     == (*mem.offset(r as isize)).hh.v.LH
                 {
@@ -15930,7 +16089,7 @@ pub unsafe fn macrocall() {
                         } else {
                             t = s;
                             loop {
-                                q = getavail();
+                                q = getavail_with_state(__tekai_state_generated_pdftexextra);
                                 (*mem.offset(p as isize)).hh.v.RH = q;
                                 (*mem.offset(q as isize)).hh.v.LH =
                                     (*mem.offset(t as isize)).hh.v.LH;
@@ -16018,7 +16177,8 @@ pub unsafe fn macrocall() {
                             for_end = n as integer;
                             if m <= for_end {
                                 loop {
-                                    zflushlist(
+                                    zflushlist_with_state(
+                                        __tekai_state_generated_pdftexextra,
                                         (*__tekai_state_generated_pdftexextra).pstack[m as usize],
                                     );
                                     let fresh72 = m;
@@ -16039,7 +16199,7 @@ pub unsafe fn macrocall() {
                             loop {
                                 q = (*__tekai_state_generated_pdftexextra).avail;
                                 if q as ::core::ffi::c_long == -(268435455 as ::core::ffi::c_long) {
-                                    q = getavail();
+                                    q = getavail_with_state(__tekai_state_generated_pdftexextra);
                                 } else {
                                     (*__tekai_state_generated_pdftexextra).avail =
                                         (*mem.offset(q as isize)).hh.v.RH;
@@ -16051,7 +16211,14 @@ pub unsafe fn macrocall() {
                                 (*mem.offset(q as isize)).hh.v.LH =
                                     (*__tekai_state_generated_pdftexextra).curtok;
                                 p = q;
-                                gettoken();
+                                // Within a group only braces affect depth.
+                                // Leave them and any special input to gettoken.
+                                (p, _) = collect_argument_run(
+                                    __tekai_state_generated_pdftexextra,
+                                    p,
+                                    -268435455,
+                                );
+                                gettoken_with_state(__tekai_state_generated_pdftexextra);
                                 if (*__tekai_state_generated_pdftexextra).curtok
                                     == (*__tekai_state_generated_pdftexextra).partoken
                                 {
@@ -16113,7 +16280,8 @@ pub unsafe fn macrocall() {
                                         for_end_0 = n as integer;
                                         if m <= for_end_0 {
                                             loop {
-                                                zflushlist(
+                                                zflushlist_with_state(
+                                                    __tekai_state_generated_pdftexextra,
                                                     (*__tekai_state_generated_pdftexextra).pstack
                                                         [m as usize],
                                                 );
@@ -16145,13 +16313,13 @@ pub unsafe fn macrocall() {
                                 }
                             }
                             rbraceptr = p;
-                            q = getavail();
+                            q = getavail_with_state(__tekai_state_generated_pdftexextra);
                             (*mem.offset(p as isize)).hh.v.RH = q;
                             (*mem.offset(q as isize)).hh.v.LH =
                                 (*__tekai_state_generated_pdftexextra).curtok;
                             p = q;
                         } else {
-                            backinput();
+                            backinput_with_state(__tekai_state_generated_pdftexextra);
                             (*__tekai_state_generated_pdftexextra).interaction
                                 as ::core::ffi::c_int
                                 == 3 as ::core::ffi::c_int;
@@ -16201,7 +16369,7 @@ pub unsafe fn macrocall() {
                                 }
                             }
                         }
-                        q = getavail();
+                        q = getavail_with_state(__tekai_state_generated_pdftexextra);
                         (*mem.offset(p as isize)).hh.v.RH = q;
                         (*mem.offset(q as isize)).hh.v.LH =
                             (*__tekai_state_generated_pdftexextra).curtok;
@@ -16288,9 +16456,9 @@ pub unsafe fn macrocall() {
                 && (*__tekai_state_generated_pdftexextra).curinput.indexfield as ::core::ffi::c_int
                     != 6 as ::core::ffi::c_int
             {
-                endtokenlist();
+                endtokenlist_with_state(__tekai_state_generated_pdftexextra);
             }
-            zbegintokenlist(refcount, 5 as ::core::ffi::c_int as quarterword);
+            zbegintokenlist_with_state(__tekai_state_generated_pdftexextra, refcount, 5);
             (*__tekai_state_generated_pdftexextra).curinput.namefield =
                 (*__tekai_state_generated_pdftexextra).warningindex;
             (*__tekai_state_generated_pdftexextra).curinput.locfield =
@@ -16726,9 +16894,13 @@ pub unsafe fn zfindsaelement(mut t: smallnumber, mut n: halfword, mut w: boolean
     *fresh80 += 1;
 }
 pub unsafe fn expand() {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+    let state = unsafe { crate::generated::pdftexextra::state() };
+    unsafe { expand_with_state(state) }
+}
 
+unsafe fn expand_with_state(
+    __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
+) {
     let mut mem: *mut memoryword = (*__tekai_state_generated_pdftexextra).zmem;
     let mut eqtb: *mut memoryword = (*__tekai_state_generated_pdftexextra).zeqtb;
     let mut t: halfword = 0;
@@ -16821,7 +16993,8 @@ pub unsafe fn expand() {
                     if (*__tekai_state_generated_pdftexextra).curptr as ::core::ffi::c_long
                         != -(268435455 as ::core::ffi::c_long)
                     {
-                        zbegintokenlist(
+                        zbegintokenlist_with_state(
+                            __tekai_state_generated_pdftexextra,
                             (*__tekai_state_generated_pdftexextra).curptr,
                             14 as ::core::ffi::c_int as quarterword,
                         );
@@ -16830,21 +17003,21 @@ pub unsafe fn expand() {
                 }
                 105 => {
                     if (*__tekai_state_generated_pdftexextra).curchr == 0 as ::core::ffi::c_int {
-                        gettoken();
+                        gettoken_with_state(__tekai_state_generated_pdftexextra);
                         t = (*__tekai_state_generated_pdftexextra).curtok;
-                        gettoken();
+                        gettoken_with_state(__tekai_state_generated_pdftexextra);
                         if (*__tekai_state_generated_pdftexextra).curcmd as ::core::ffi::c_int
                             > 103 as ::core::ffi::c_int
                         {
-                            expand();
+                            expand_with_state(__tekai_state_generated_pdftexextra);
                         } else {
-                            backinput();
+                            backinput_with_state(__tekai_state_generated_pdftexextra);
                         }
                         (*__tekai_state_generated_pdftexextra).curtok = t;
-                        backinput();
+                        backinput_with_state(__tekai_state_generated_pdftexextra);
                         break;
                     } else {
-                        gettoken();
+                        gettoken_with_state(__tekai_state_generated_pdftexextra);
                         if (*__tekai_state_generated_pdftexextra).curcmd as ::core::ffi::c_int
                             == 108 as ::core::ffi::c_int
                             && (*__tekai_state_generated_pdftexextra).curchr
@@ -16888,13 +17061,13 @@ pub unsafe fn expand() {
                             (*__tekai_state_generated_pdftexextra).scannerstatus as smallnumber;
                         (*__tekai_state_generated_pdftexextra).scannerstatus =
                             0 as ::core::ffi::c_uchar;
-                        gettoken();
+                        gettoken_with_state(__tekai_state_generated_pdftexextra);
                         (*__tekai_state_generated_pdftexextra).scannerstatus =
                             savescannerstatus as ::core::ffi::c_uchar;
                         t = (*__tekai_state_generated_pdftexextra).curtok;
-                        backinput();
+                        backinput_with_state(__tekai_state_generated_pdftexextra);
                         if t >= 4095 as ::core::ffi::c_int && t != 19617 as ::core::ffi::c_int {
-                            p = getavail();
+                            p = getavail_with_state(__tekai_state_generated_pdftexextra);
                             (*mem.offset(p as isize)).hh.v.LH =
                                 19618 as ::core::ffi::c_int as halfword;
                             (*mem.offset(p as isize)).hh.v.RH =
@@ -16908,7 +17081,7 @@ pub unsafe fn expand() {
                             (*__tekai_state_generated_pdftexextra).scannerstatus as smallnumber;
                         (*__tekai_state_generated_pdftexextra).scannerstatus =
                             0 as ::core::ffi::c_uchar;
-                        gettoken();
+                        gettoken_with_state(__tekai_state_generated_pdftexextra);
                         (*__tekai_state_generated_pdftexextra).scannerstatus =
                             savescannerstatus as ::core::ffi::c_uchar;
                         if (*__tekai_state_generated_pdftexextra).curcs < 514 as ::core::ffi::c_int
@@ -16954,8 +17127,8 @@ pub unsafe fn expand() {
                             (*__tekai_state_generated_pdftexextra).curcs =
                                 0 as ::core::ffi::c_int as halfword;
                         } else {
-                            backinput();
-                            p = getavail();
+                            backinput_with_state(__tekai_state_generated_pdftexextra);
+                            p = getavail_with_state(__tekai_state_generated_pdftexextra);
                             (*mem.offset(p as isize)).hh.v.LH =
                                 19620 as ::core::ffi::c_int as halfword;
                             (*mem.offset(p as isize)).hh.v.RH =
@@ -16967,14 +17140,14 @@ pub unsafe fn expand() {
                     }
                 }
                 110 => {
-                    r = getavail();
+                    r = getavail_with_state(__tekai_state_generated_pdftexextra);
                     p = r;
                     b = (*__tekai_state_generated_pdftexextra).isincsname;
                     (*__tekai_state_generated_pdftexextra).isincsname = true_0 as boolean;
                     loop {
-                        getxtoken();
+                        getxtoken_with_state(__tekai_state_generated_pdftexextra);
                         if (*__tekai_state_generated_pdftexextra).curcs == 0 as ::core::ffi::c_int {
-                            q = getavail();
+                            q = getavail_with_state(__tekai_state_generated_pdftexextra);
                             (*mem.offset(p as isize)).hh.v.RH = q;
                             (*mem.offset(q as isize)).hh.v.LH =
                                 (*__tekai_state_generated_pdftexextra).curtok;
@@ -17070,7 +17243,7 @@ pub unsafe fn expand() {
                     (*__tekai_state_generated_pdftexextra).curtok =
                         ((*__tekai_state_generated_pdftexextra).curcs as ::core::ffi::c_int
                             + 4095 as ::core::ffi::c_int) as halfword;
-                    backinput();
+                    backinput_with_state(__tekai_state_generated_pdftexextra);
                     break;
                 }
                 111 => {
@@ -17193,11 +17366,11 @@ pub unsafe fn expand() {
             if ((*__tekai_state_generated_pdftexextra).curcmd as ::core::ffi::c_int)
                 < 118 as ::core::ffi::c_int
             {
-                macrocall();
+                macrocall_with_state(__tekai_state_generated_pdftexextra);
             } else {
                 (*__tekai_state_generated_pdftexextra).curtok =
                     19615 as ::core::ffi::c_int as halfword;
-                backinput();
+                backinput_with_state(__tekai_state_generated_pdftexextra);
             }
             break;
         }
@@ -17216,9 +17389,13 @@ pub unsafe fn expand() {
     (*__tekai_state_generated_pdftexextra).expanddepthcount -= 1;
 }
 pub unsafe fn getxtoken() {
-    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
-        unsafe { crate::generated::pdftexextra::state() };
+    let state = unsafe { crate::generated::pdftexextra::state() };
+    unsafe { getxtoken_with_state(state) }
+}
 
+unsafe fn getxtoken_with_state(
+    __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State,
+) {
     loop {
         getnext_with_state(__tekai_state_generated_pdftexextra);
         if (*__tekai_state_generated_pdftexextra).curcmd as ::core::ffi::c_int
@@ -17232,7 +17409,7 @@ pub unsafe fn getxtoken() {
             if ((*__tekai_state_generated_pdftexextra).curcmd as ::core::ffi::c_int)
                 < 118 as ::core::ffi::c_int
             {
-                macrocall();
+                macrocall_with_state(__tekai_state_generated_pdftexextra);
             } else {
                 (*__tekai_state_generated_pdftexextra).curcs =
                     15520 as ::core::ffi::c_int as halfword;
@@ -17240,7 +17417,7 @@ pub unsafe fn getxtoken() {
                 break;
             }
         } else {
-            expand();
+            expand_with_state(__tekai_state_generated_pdftexextra);
         }
     }
     if (*__tekai_state_generated_pdftexextra).curcs == 0 as ::core::ffi::c_int {
@@ -17259,7 +17436,7 @@ pub unsafe fn xtoken() {
     while (*__tekai_state_generated_pdftexextra).curcmd as ::core::ffi::c_int
         > 103 as ::core::ffi::c_int
     {
-        expand();
+        expand_with_state(__tekai_state_generated_pdftexextra);
         getnext_with_state(__tekai_state_generated_pdftexextra);
     }
     if (*__tekai_state_generated_pdftexextra).curcs == 0 as ::core::ffi::c_int {
@@ -83450,4 +83627,158 @@ pub(crate) unsafe fn check_state_construction(phase: u8) {
     let destination = state();
     assert!(!destination.is_null());
     let _ = (invocation, phase);
+}
+
+#[cfg(test)]
+#[test]
+fn list_scanner_matches_full_scanner() {
+    // Both scanners see the same list node and control sequence table.
+    // Keep the owned storage alive until after the invocation is dropped.
+    let mut nodes = [memoryword { gr: 0.0 }; 4];
+    let mut meanings = vec![memoryword { gr: 0.0 }; 29339];
+    let mut parameters = [3, -268435455];
+    let mut stack = std::mem::MaybeUninit::<instaterecord>::uninit();
+    crate::invocation_state::with_fixture(|| unsafe {
+        let state = crate::generated::pdftexextra::state();
+        (*state).zmem = nodes.as_mut_ptr();
+        (*state).zeqtb = meanings.as_mut_ptr();
+        (*state).paramstack = parameters.as_mut_ptr();
+        (*state).inputstack = stack.as_mut_ptr();
+        (*state).stacksize = 1;
+        (*(*state).zmem.add(3)).hh.v.LH = 11 * 256 + 65;
+        (*(*state).zmem.add(3)).hh.v.RH = -268435455;
+        let node = (*state).zmem.add(1);
+        (*node).hh.v.RH = 2;
+        // A noexpand marker consumes this second control sequence.
+        (*(*state).zmem.add(2)).hh.v.LH = 4095 + 3;
+        (*(*state).zeqtb.add(3)).hh.u.B0 = 114;
+        let meaning = (*state).zeqtb.add(2);
+        (*meaning).hh.v.RH = 12345;
+        (*state).mubytecswrite[2] = -268435455;
+        (*state).mubytecswrite[3] = -268435455;
+        let check = |token, command, writing| {
+            (*node).hh.v.LH = token;
+            (*meaning).hh.u.B0 = command;
+            (*state).writenoexpanding = writing;
+            let scan = |full: bool| {
+                (*state).inputptr = 0;
+                (*state).curinput.limitfield = 0;
+                (*state).curinput.statefield = 0;
+                (*state).curinput.locfield = 1;
+                (*state).curcs = 99;
+                (*state).curcmd = 99;
+                (*state).curchr = 99;
+                (*state).alignstate = 100;
+                if full {
+                    getnext_full(state);
+                } else {
+                    getnext_with_state(state);
+                }
+                (
+                    (*state).inputptr,
+                    (*state).curinput.locfield,
+                    (*state).curcs,
+                    (*state).curcmd,
+                    (*state).curchr,
+                    (*state).alignstate,
+                )
+            };
+            assert_eq!(scan(false), scan(true), "token {token}, command {command}");
+        };
+        for token in 0..4095 {
+            if token / 256 != 5 {
+                check(token, 0, 0);
+            }
+        }
+        // The first argument contains one letter. The second is empty and
+        // must resume the enclosing list at its next control sequence.
+        check(5 * 256 + 1, 0, 0);
+        check(5 * 256 + 2, 0, 0);
+        for command in 0..=119 {
+            check(4095 + 2, command, 0);
+            check(4095 + 2, command, 1);
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn argument_run_matches_individual_reads_and_allocations() {
+    const NULL: halfword = -268435455;
+    const TAIL: halfword = 9;
+    const FREE: halfword = 10;
+    let mut nodes = [memoryword { gr: 0.0 }; 16];
+    let mut meanings = vec![memoryword { gr: 0.0 }; 29339];
+    crate::invocation_state::with_fixture(|| unsafe {
+        let state = crate::generated::pdftexextra::state();
+        (*state).zmem = nodes.as_mut_ptr();
+        (*state).zeqtb = meanings.as_mut_ptr();
+        (*(*state).zeqtb.add(2)).hh.u.B0 = 114;
+        (*(*state).zeqtb.add(2)).hh.v.RH = 123;
+        (*(*state).zeqtb.add(3)).hh.u.B0 = 119;
+        (*(*state).zeqtb.add(4)).hh.u.B0 = 4;
+        (*state).partoken = 4095 + 5;
+        let mem = (*state).zmem;
+        for stop in [256, 512, 1024, 1281, 4095, 4098, 4099, 4100, 3053] {
+            let tokens = [3072, 4097, 2592, 2833, stop, 3000];
+            for available in 0..=6 {
+                let expected = available.min(4);
+                let run = |bulk: bool| {
+                    for index in 0..16 {
+                        *mem.add(index) = memoryword { gr: 0.0 };
+                    }
+                    for (i, token) in tokens.iter().enumerate() {
+                        (*mem.add(i + 1)).hh.v.LH = *token;
+                        (*mem.add(i + 1)).hh.v.RH = i as halfword + 2;
+                    }
+                    (*mem.add(tokens.len())).hh.v.RH = NULL;
+                    (*mem.offset(TAIL as isize)).hh.v.RH = NULL;
+                    let mut free = NULL;
+                    for i in 0..available {
+                        (*mem.offset((FREE + i) as isize)).hh.v.RH = free;
+                        free = FREE + i;
+                    }
+                    (*state).avail = free;
+                    (*state).dynused = 17;
+                    (*state).curinput.statefield = 0;
+                    (*state).curinput.locfield = 1;
+                    (*state).nonewcontrolsequence = 0;
+                    (*state).curcmd = 0;
+                    (*state).curchr = 0;
+                    (*state).curcs = 0;
+                    (*state).curtok = 0;
+                    let mut tail = TAIL;
+                    if bulk {
+                        let (end, count) = collect_argument_run(state, tail, 3053);
+                        assert_eq!(count, expected);
+                        tail = end;
+                    } else {
+                        for _ in 0..expected {
+                            gettoken_with_state(state);
+                            let next = getavail_with_state(state);
+                            (*mem.offset(tail as isize)).hh.v.RH = next;
+                            (*mem.offset(next as isize)).hh.v.LH = (*state).curtok;
+                            tail = next;
+                        }
+                    }
+                    let words = (0..16)
+                        .map(|i| ((*mem.add(i)).hh.v.LH, (*mem.add(i)).hh.v.RH))
+                        .collect::<Vec<_>>();
+                    (
+                        words,
+                        tail,
+                        (*state).avail,
+                        (*state).dynused,
+                        (*state).curinput.locfield,
+                        (*state).nonewcontrolsequence,
+                        (*state).curcmd,
+                        (*state).curchr,
+                        (*state).curcs,
+                        (*state).curtok,
+                    )
+                };
+                assert_eq!(run(true), run(false), "stop {stop}, free {available}");
+            }
+        }
+    });
 }

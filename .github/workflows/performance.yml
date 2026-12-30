@@ -468,6 +468,17 @@ jobs:
             --warm-cache-min-sample-seconds 1.0 --max-iterations 512 --gate \
             2>&1 | tee "$PERFORMANCE_REPORT_DIR/comparison.log"
 
+      - name: Measure uncached 50-page LeJEPA builds with and without TeX installation
+        if: ${{ !cancelled() && steps.metadata.outcome == 'success' && github.event_name == 'pull_request' }}
+        timeout-minutes: 16
+        run: |
+          wc -c "$BASELINE_TARGET_DIR/release/tekai" "$CARGO_TARGET_DIR/release/tekai"
+          python3 -B tools/benchmark_clean_paper.py \
+            --baseline "$BASELINE_TARGET_DIR/release/tekai" \
+            --candidate "$CARGO_TARGET_DIR/release/tekai" \
+            --output "$PERFORMANCE_REPORT_DIR/clean-paper.json" \
+            2>&1 | tee "$PERFORMANCE_REPORT_DIR/clean-paper.log"
+
       - name: Build the bounded experimental expansion fixture
         id: expansion
         if: ${{ !cancelled() && steps.build.outcome == 'success' && env.PERFORMANCE_PROFILE == 'full' }}
@@ -540,7 +551,7 @@ jobs:
             printf '%s\n' 'The performance report was not completed. Check the build and runner logs in the artifact. This is not a passing diagnostic result.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [[ -f "$PERFORMANCE_REPORT_DIR/comparison.md" ]]; then
-            cat "$PERFORMANCE_REPORT_DIR/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+            tee -a "$GITHUB_STEP_SUMMARY" < "$PERFORMANCE_REPORT_DIR/comparison.md"
           else
             printf '\n%s\n' 'The paired comparison was not completed. Its missing report is not a passing performance gate.' >> "$GITHUB_STEP_SUMMARY"
           fi

@@ -1614,6 +1614,31 @@ fn check_builds_and_caches_without_external_tools_or_tex_installation() {
     );
 }
 
+#[test]
+fn first_package_install_keeps_the_tex_error_and_allows_a_clean_retry() {
+    let project = Project::new();
+    let source = r"\documentclass{article}
+\usepackage{xcolor}
+\begin{document}
+\UndefinedTekaiCommand
+\end{document}
+";
+    project.write("main.tex", source);
+    let args = ["build", "main.tex", "--report-json"];
+    let failed = project.run(&args);
+    assert!(!failed.status.success());
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(error.contains("Undefined control sequence"), "{error}");
+    assert!(!error.contains("changed during compilation"), "{error}");
+    assert!(!project.0.join("build/main.pdf").exists());
+
+    project.write("main.tex", &source.replace(r"\UndefinedTekaiCommand", "OK"));
+    assert_eq!(project.success(&args)["skipped"], false);
+    let cached = project.success(&args);
+    assert_eq!(cached["skipped"], true);
+    assert_eq!(cached["tex_runs"], 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn bundled_cache_observes_source_edits_with_preserved_mtime() {

@@ -245,8 +245,11 @@ python3 tools/verify_bundled_papers.py --engine target/release/tekai
 The first command includes both large-paper builds with an empty `PATH`.
 CI runs it before installing optional compatibility tools. The second command
 uses Poppler and a small, checksum-pinned upstream pdfTeX reference extracted
-temporarily. It compares all pages with the same bundled format, packages,
-fonts, and auxiliary files. These are verification tools, not CLI dependencies.
+temporarily. The verifier checks the digest of both original TeX archives
+and unpacks a complete, independent tree for pdfTeX. It compares all pages
+with the same bundled format, packages, fonts, and auxiliary files.
+`reference_single_pass_ms` covers one upstream invocation with the paper's
+auxiliaries prepared. Use the clean-paper benchmark for full build timing.
 See [`runtime/README.md`](../runtime/README.md) for rebuilding the data and
 matching format without MacTeX.
 
@@ -294,6 +297,58 @@ whole-preview fallback.
 Performance changes are accepted only with the relevant correctness gate. In
 particular, final-build optimizations require rendered parity, and watch changes
 must preserve dependency filtering and structural fallbacks.
+
+### Bundled file lookup
+
+The engine build script splits each pinned USTAR archive into independent
+gzip members. Small, adjacent TeX inputs share a block of at most 64 KiB
+of uncompressed tar data. Larger inputs, the filename database and the
+top-level notices and manifests each have their own member. A sorted
+directory maps relative paths to compressed ranges. A lookup copies only
+the named file and checks the entire block's gzip checksum before
+publication. Tests compare the entire decoded
+stream against the checked-in tar data, including headers and padding.
+This moves compression to the Rust build and adds per-member overhead to
+the executable. Release builds use the default gzip level to limit the
+size of the embedded packs. Debug builds use fast compression to keep
+local rebuilds cheap. Both produce the same decoded archive and use the
+same lookup and verification code.
+
+`runtime::input_root()` prefers an existing full installation. Otherwise
+it prepares `indexed-v1/texmf-<bundle-id>` with the filename database and
+notices. Its completion marker covers the index. After lookup chooses a
+file, Tekai validates the member before linking it into the tree. A
+receipt ties first publication to the exact path, device, inode and change
+time so generation checks can distinguish extraction from source edits.
+`runtime::texmf_root()` still requests the full distribution, including
+source and documentation. The two installations use distinct directories.
+
+### Uncached 50-page paper
+
+Compare two release builds on the same Mac with Poppler installed. Use a
+clean checkout so the input directory contains only the bundled paper.
+
+```sh
+python3 -B tools/benchmark_clean_paper.py \
+  --baseline /path/to/baseline/tekai --candidate target/release/tekai \
+  --output target/clean-paper.json
+```
+
+Each of the six pairs per mode alternates binary order. Every invocation
+gets a fresh LeJEPA source copy, output directory, home, and empty auxiliary,
+BibTeX and preamble caches. In `empty` mode the timer includes preparing
+the runtime, unpacking required files and preparing the engine format.
+In `installed` mode each binary retains only its own TeX inputs and raw
+format from its first empty run.
+The OS file cache remains in use.
+
+Elapsed time runs from launching the CLI through process completion.
+The report records individual samples, per-binary medians and the median
+paired percentage change. The engine-reported time in TeX passes is a
+separate diagnostic. The benchmark checks convergence, bibliography
+processing, 50 pages and identical extracted text outside the timer.
+Timing is advisory. The paired performance gate and rendered pdfTeX
+comparison still run separately.
 
 ### Lookup sessions and retention limits
 

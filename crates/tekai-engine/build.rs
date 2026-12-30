@@ -1,9 +1,12 @@
+mod pack_runtime;
+
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=pack_runtime.rs");
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
@@ -30,6 +33,13 @@ fn main() {
             .canonicalize()
             .unwrap();
         println!("cargo:rerun-if-changed={}", path.display());
+        let path = if relative.ends_with(".tar.gz") {
+            let packed = output.join(format!("{name}.pack"));
+            pack_runtime::pack(&path, &packed).expect("pack immutable TeX inputs");
+            packed
+        } else {
+            path
+        };
         let path = path.to_str().expect("embedded asset paths must be UTF-8");
         if object_embed {
             let symbol = format!("tekai_embedded_{name}");
