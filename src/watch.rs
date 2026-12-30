@@ -7,13 +7,15 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use notify::{Event, RecursiveMode, Watcher};
+use notify::event::{AccessKind, AccessMode};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 
 use crate::compiler::{
-    BibMode, BuildOptions, DraftPrepass, Engine, Runner, build, build_dependency_paths,
-    current_source_dependency_paths,
+    BibMode, BuildOptions, BuildReport, DraftPrepass, Engine, InputsChanged, Runner, build,
+    build_dependency_paths, current_source_dependency_paths,
 };
-use crate::lint::{LintConfig, format_diagnostic, has_errors, lint_paths};
+use crate::lint::{Diagnostic, LintConfig, format_diagnostic, has_errors, lint_paths};
+use crate::report::{self, BuildKind, JsonBuildReport, JsonLintReport, WatchEvent};
 
 #[path = "watch_events.rs"]
 mod events;
@@ -29,6 +31,29 @@ pub struct WatchOptions {
     pub lint_config: LintConfig,
     pub lint: bool,
     pub fail_on_warnings: bool,
+    /// Also describe progress as JSON lines on stdout.
+    pub report_json: bool,
+}
+
+impl WatchOptions {
+    fn emit(&self, event: &WatchEvent<'_>) {
+        if self.report_json && report::emit(event).is_err() {
+            // The editor or script that asked for events is gone. No build runs
+            // while an event is written, so nothing is left half finished.
+            eprintln!("event reader closed; watch stopped");
+            std::process::exit(0);
+        }
+    }
+
+    fn emit_lint(&self, ok: bool, diagnostics: &[Diagnostic], error: Option<String>) {
+        if self.report_json {
+            self.emit(&WatchEvent::LintFinished {
+                ok,
+                error,
+                lint: JsonLintReport::from(diagnostics),
+            });
+        }
+    }
 }
 
 pub fn watch(options: WatchOptions) -> Result<()> {
@@ -52,6 +77,10 @@ pub fn watch(options: WatchOptions) -> Result<()> {
     };
     let mut hot_preview = HotPreviewState::new(&options);
     eprintln!("watching {}", options.root.display());
+    options.emit(&WatchEvent::Watching {
+        main: &options.main,
+        root: &options.root,
+    });
     let mut lint_state = WatchLintState::default();
     let initial_build_ok = run_once(
         &options,
@@ -75,8 +104,8 @@ pub fn watch(options: WatchOptions) -> Result<()> {
     {
         match wait_for_relevant_event(&rx, final_after_idle, &filter) {
             WaitForEvent::Idle => {
-                eprintln!("--- tekai final rebuild {:?} ---", Instant::now());
-                run_build_once(final_build_options, "final rebuild");
+                eprintln!("--- tekai final rebuild {} ---", wall_clock());
+                run_build_once(&options, final_build_options, "final rebuild");
                 refresh_dependency_filter(&options, &mut filter, &mut watcher);
             }
             WaitForEvent::Event(event) => pending_event = Some(event),
@@ -116,8 +145,8 @@ pub fn watch(options: WatchOptions) -> Result<()> {
         {
             match wait_for_relevant_event(&rx, final_after_idle, &filter) {
                 WaitForEvent::Idle => {
-                    eprintln!("--- tekai final rebuild {:?} ---", Instant::now());
-                    run_build_once(final_build_options, "final rebuild");
+                    eprintln!("--- tekai final rebuild {} ---", wall_clock());
+                    run_build_once(&options, final_build_options, "final rebuild");
                     refresh_dependency_filter(&options, &mut filter, &mut watcher);
                 }
                 WaitForEvent::Event(event) => pending_event = Some(event),
@@ -199,8 +228,10 @@ impl WatchLintState {
                 for diagnostic in &diagnostics {
                     eprintln!("{}", format_diagnostic(diagnostic));
                 }
-                if has_errors(&diagnostics) || (options.fail_on_warnings && !diagnostics.is_empty())
-                {
+                let blocked = has_errors(&diagnostics)
+                    || (options.fail_on_warnings && !diagnostics.is_empty());
+                options.emit_lint(!blocked, &diagnostics, None);
+                if blocked {
                     eprintln!("lint failed; build skipped");
                     false
                 } else {
@@ -210,6 +241,7 @@ impl WatchLintState {
             }
             Err(error) => {
                 eprintln!("lint failed: {error:#}");
+                options.emit_lint(false, &[], Some(format!("{error:#}")));
                 false
             }
         };
@@ -237,7 +269,7 @@ fn run_once(
     hot_preview: Option<&mut HotPreviewState>,
     lint_state: &mut WatchLintState,
 ) -> bool {
-    eprintln!("--- tekai {label} {:?} ---", Instant::now());
+    eprintln!("--- tekai {label} {} ---", wall_clock());
     if !lint_state.check(options, &lint_scope) {
         return false;
     }
@@ -252,49 +284,96 @@ fn run_once(
             }
         }
     }
-    run_build_once(&options.build_options, label)
+    run_build_once(options, &options.build_options, label)
 }
 
-fn run_build_once(build_options: &BuildOptions, label: &str) -> bool {
-    match build(build_options) {
-        Ok(report) => {
-            if let Some(pdf) = report.pdf_path {
-                if report.skipped {
-                    eprintln!(
-                        "cached {} in {:.2?} (inputs unchanged)",
-                        pdf.display(),
-                        report.elapsed
-                    );
-                } else if report.tex_runs == 0 {
-                    eprintln!("built {} in {:.2?}", pdf.display(), report.elapsed);
-                } else {
-                    eprintln!(
-                        "built {} in {:.2?} ({} TeX run{}, {} bibliography run{}, {} index run{}, {} external run{})",
-                        pdf.display(),
-                        report.elapsed,
-                        report.tex_runs,
-                        if report.tex_runs == 1 { "" } else { "s" },
-                        report.bibliography_runs,
-                        if report.bibliography_runs == 1 {
-                            ""
-                        } else {
-                            "s"
-                        },
-                        report.index_runs,
-                        if report.index_runs == 1 { "" } else { "s" },
-                        report.external_runs,
-                        if report.external_runs == 1 { "" } else { "s" }
-                    );
-                }
-            } else {
-                eprintln!("build finished in {:.2?}", report.elapsed);
+fn run_build_once(options: &WatchOptions, build_options: &BuildOptions, label: &str) -> bool {
+    let kind = if build_options.fast || build_options.once {
+        BuildKind::Preview
+    } else {
+        BuildKind::Exact
+    };
+    run_build(options, build_options, label, kind)
+}
+
+/// Saving again while TeX runs is normal in a live session. That result is
+/// superseded, not wrong, so build the newer sources without waiting for an
+/// event. Other files can change a watched directory without sending one, and
+/// the bound keeps an unusable clock or filesystem from looping forever.
+const MAX_SUPERSEDED_BUILDS: usize = 3;
+
+fn run_build(
+    options: &WatchOptions,
+    build_options: &BuildOptions,
+    label: &str,
+    kind: BuildKind,
+) -> bool {
+    let mut superseded_builds = 0;
+    loop {
+        options.emit(&WatchEvent::BuildStarted { kind });
+        let error = match build(build_options) {
+            Ok(report) => {
+                print_build(&report);
+                options.emit(&WatchEvent::BuildFinished {
+                    kind,
+                    ok: true,
+                    superseded: false,
+                    error: None,
+                    report: Some(JsonBuildReport::from(&report)),
+                });
+                return true;
             }
-            true
-        }
-        Err(error) => {
+            Err(error) => error,
+        };
+        let superseded =
+            error.is::<InputsChanged>() && superseded_builds + 1 < MAX_SUPERSEDED_BUILDS;
+        options.emit(&WatchEvent::BuildFinished {
+            kind,
+            ok: false,
+            superseded,
+            error: Some(format!("{error:#}")),
+            report: None,
+        });
+        if !superseded {
             eprintln!("{label} failed: {error:#}");
-            false
+            return false;
         }
+        superseded_builds += 1;
+        eprintln!("{label} superseded by a newer change, rebuilding");
+    }
+}
+
+fn print_build(report: &BuildReport) {
+    if let Some(pdf) = &report.pdf_path {
+        if report.skipped {
+            eprintln!(
+                "cached {} in {:.2?} (inputs unchanged)",
+                pdf.display(),
+                report.elapsed
+            );
+        } else if report.tex_runs == 0 {
+            eprintln!("built {} in {:.2?}", pdf.display(), report.elapsed);
+        } else {
+            eprintln!(
+                "built {} in {:.2?} ({} TeX run{}, {} bibliography run{}, {} index run{}, {} external run{})",
+                pdf.display(),
+                report.elapsed,
+                report.tex_runs,
+                if report.tex_runs == 1 { "" } else { "s" },
+                report.bibliography_runs,
+                if report.bibliography_runs == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                report.index_runs,
+                if report.index_runs == 1 { "" } else { "s" },
+                report.external_runs,
+                if report.external_runs == 1 { "" } else { "s" }
+            );
+        }
+    } else {
+        eprintln!("build finished in {:.2?}", report.elapsed);
     }
 }
 
@@ -302,7 +381,9 @@ fn debounce_durations(hot_preview: bool) -> (Duration, Duration) {
     if hot_preview {
         (Duration::from_millis(12), Duration::from_millis(100))
     } else {
-        (Duration::from_millis(120), Duration::from_millis(1_000))
+        // One save settles within a few milliseconds. A longer burst, such as a
+        // branch switch, keeps extending this and any overlap is rebuilt.
+        (Duration::from_millis(40), Duration::from_millis(1_000))
     }
 }
 
@@ -604,7 +685,12 @@ impl HotPreviewState {
         let mut warm_options = document.build_options;
         warm_options.out_dir = document.warm_out_dir;
         warm_options.quiet = true;
-        if run_build_once(&warm_options, "hot preview prewarm") {
+        if run_build(
+            options,
+            &warm_options,
+            "hot preview prewarm",
+            BuildKind::Prewarm,
+        ) {
             self.warmed = true;
         }
     }
@@ -626,7 +712,12 @@ impl HotPreviewState {
                 return HotPreviewOutcome::Failed(error);
             }
         };
-        let ok = run_build_once(&document.build_options, "hot preview");
+        let ok = run_build(
+            options,
+            &document.build_options,
+            "hot preview",
+            BuildKind::Fragment,
+        );
         self.remember_paths(changed_paths.iter());
         if ok {
             self.warmed = true;
@@ -1444,9 +1535,24 @@ fn dependency_watch_dirs(
         .collect()
 }
 
+/// Local time as HH:MM:SS, for the line above each build's output.
+fn wall_clock() -> String {
+    // D:YYYYMMDDHHMMSS and the time zone.
+    let stamp = tekai_engine::runtime::LocalPdfDateFormatter::new()
+        .format(std::time::SystemTime::now())
+        .unwrap_or_default();
+    match (stamp.get(10..12), stamp.get(12..14), stamp.get(14..16)) {
+        (Some(hours), Some(minutes), Some(seconds)) => format!("{hours}:{minutes}:{seconds}"),
+        _ => String::new(),
+    }
+}
+
 fn relevant_event_paths(event: &Event, filter: &WatchFilter) -> Option<Vec<PathBuf>> {
     if event.need_rescan() {
         return Some(vec![filter.root.clone()]);
+    }
+    if is_only_a_read(&event.kind) {
+        return None;
     }
     let mut paths = event
         .paths
@@ -1466,6 +1572,15 @@ fn relevant_event_paths(event: &Event, filter: &WatchFilter) -> Option<Vec<PathB
         paths.dedup();
         Some(paths)
     }
+}
+
+/// Linux reports opening a file as well as changing it, and every build opens
+/// every source. Taking that for an edit would start the next build at once.
+fn is_only_a_read(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Access(access) if *access != AccessKind::Close(AccessMode::Write)
+    )
 }
 
 fn is_known_dependency(path: &Path, dependency_paths: &HashSet<PathBuf>) -> bool {
@@ -1590,7 +1705,7 @@ mod tests {
     use std::thread;
 
     use crate::compiler::{BibMode, DraftPrepass, Engine, Runner, build};
-    use notify::event::{DataChange, ModifyKind};
+    use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
     use notify::{Event, EventKind};
 
     use super::*;
@@ -1838,6 +1953,24 @@ mod tests {
         assert!(relevant_event_paths(&event, &filter).is_some());
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reading_a_source_does_not_count_as_an_edit() {
+        let root = unique_temp_dir("tekai-watch-filter-test");
+        let filter = WatchFilter {
+            root: root.clone(),
+            ignored_out_dir: root.join("out"),
+            dependency_paths: HashSet::new(),
+            watched_dependency_dirs: HashSet::new(),
+        };
+        let seen = |access| {
+            let event = Event::new(EventKind::Access(access)).add_path(root.join("main.tex"));
+            relevant_event_paths(&event, &filter).is_some()
+        };
+        assert!(!seen(AccessKind::Open(AccessMode::Any)));
+        assert!(!seen(AccessKind::Close(AccessMode::Read)));
+        assert!(seen(AccessKind::Close(AccessMode::Write)));
     }
 
     #[test]
@@ -3060,6 +3193,7 @@ printf 'deterministic fixture completed\n' > "$out/main.log"
             lint_config: LintConfig::default(),
             lint: true,
             fail_on_warnings: true,
+            report_json: false,
         }
     }
 

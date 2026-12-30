@@ -165,7 +165,7 @@ pub struct CheckArgs {
 
 #[derive(Debug, Args, Clone)]
 #[command(
-    after_help = "EXAMPLES:\n  tekai watch main.tex --allow-warnings\n  tekai watch main.tex --preview --allow-warnings\n  tekai watch main.tex --preview --final-after-idle-ms 1500 --allow-warnings"
+    after_help = "EXAMPLES:\n  tekai watch main.tex --allow-warnings\n  tekai watch main.tex --preview --allow-warnings\n  tekai watch main.tex --preview --final-after-idle-ms 1500 --allow-warnings\n  tekai watch main.tex --no-lint --report-json"
 )]
 pub struct WatchArgs {
     /// Root TeX document to rebuild.
@@ -191,6 +191,10 @@ pub struct WatchArgs {
     #[arg(long, value_name = "MS", requires = "preview")]
     pub final_after_idle_ms: Option<u64>,
 
+    /// Emit one JSON event per line to stdout for editors and other tools.
+    #[arg(long)]
+    pub report_json: bool,
+
     #[command(flatten)]
     pub flags: BuildFlags,
 
@@ -200,7 +204,7 @@ pub struct WatchArgs {
 
 #[derive(Debug, Args, Clone)]
 #[command(
-    after_help = "EXAMPLES:\n  tekai lint\n  tekai lint paper --allow-warnings\n  tekai lint main.tex --report-json --allow-warnings"
+    after_help = "EXAMPLES:\n  tekai lint\n  tekai lint paper --allow-warnings\n  tekai lint main.tex --report-json --allow-warnings\n  tekai lint --stdin-filepath main.tex --report-json < unsaved.tex"
 )]
 pub struct LintArgs {
     /// Files or directories to lint. Defaults to the current directory.
@@ -214,13 +218,17 @@ pub struct LintArgs {
     #[arg(long)]
     pub report_json: bool,
 
+    /// Lint standard input as if it were PATH, using the nearest config above PATH.
+    #[arg(long, value_name = "PATH", conflicts_with = "paths")]
+    pub stdin_filepath: Option<PathBuf>,
+
     #[command(flatten)]
     pub flags: LintFlags,
 }
 
 #[derive(Debug, Args, Clone)]
 #[command(
-    after_help = "EXAMPLES:\n  tekai format\n  tekai format paper --allow-warnings\n  tekai format main.tex chapter.tex --config paper/tekai.toml\n  tekai format paper --check --report-json\n\nUses the same conservative fixes as `tekai check --fix`, but never compiles. Remaining lint errors and, by default, warnings return exit code 1. Check mode also fails when a file would change, even with --allow-warnings."
+    after_help = "EXAMPLES:\n  tekai format\n  tekai format paper --allow-warnings\n  tekai format main.tex chapter.tex --config paper/tekai.toml\n  tekai format paper --check --report-json\n  tekai format --stdin-filepath main.tex < main.tex\n\nUses the same conservative fixes as `tekai check --fix`, but never compiles. Remaining lint errors and, by default, warnings return exit code 1. Check mode also fails when a file would change, even with --allow-warnings.\n\nWith --stdin-filepath, the formatted source goes to stdout and remaining lint diagnostics never fail the command, so editors can use it as a filter."
 )]
 pub struct FormatArgs {
     /// Files or directories to format. Defaults to the current directory.
@@ -237,6 +245,10 @@ pub struct FormatArgs {
     /// Emit fix counts, changed paths, and lint diagnostics as JSON.
     #[arg(long)]
     pub report_json: bool,
+
+    /// Format standard input as if it were PATH and write the result to stdout.
+    #[arg(long, value_name = "PATH", conflicts_with = "paths")]
+    pub stdin_filepath: Option<PathBuf>,
 
     /// Suppress text output. JSON reports are still emitted.
     #[arg(short, long)]

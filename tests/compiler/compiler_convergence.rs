@@ -50,7 +50,7 @@ const CHANGED_STANDARD_SIDECAR_DOC: &str = r#"\documentclass{article}
 \begin{document}
 See Figure~\ref{fig:box}.
 \begin{figure}
-\includegraphics[width=1cm]{example-image}
+\includegraphics[width=1cm]{figure}
 \caption{Box}\label{fig:box}
 \end{figure}
 \makeatletter
@@ -142,17 +142,13 @@ fn direct_runner_promotes_after_stale_file_change_warning_without_standard_file_
 #[test]
 fn direct_runner_reruns_when_promoted_pdf_changes_standard_sidecars() {
     let _test_guard = super::lock();
-    if !command_available("pdflatex") || !tex_file_available("example-image.pdf") {
-        eprintln!(
-            "skipping changed standard-sidecar convergence test; pdflatex or example-image is unavailable"
-        );
-        return;
-    }
+    let _environment = super::compiler_cache::bundled_environment();
 
     let root = unique_temp_dir("tekai-changed-standard-sidecar-test");
     let main = root.join("main.tex");
     let out_dir = root.join("out");
     fs::write(&main, CHANGED_STANDARD_SIDECAR_DOC).expect("failed to write test document");
+    fs::write(root.join("figure.png"), super::RED_PIXEL).unwrap();
 
     let first = build(&BuildOptions {
         draft_prepass: DraftPrepass::Auto,
@@ -171,12 +167,10 @@ fn direct_runner_reruns_when_promoted_pdf_changes_standard_sidecars() {
     assert!(!first.passes[1].pdf_output, "{first:#?}");
     assert!(!first.passes[2].draft, "{first:#?}");
     assert!(first.passes[2].pdf_output, "{first:#?}");
-    if tex_file_available("mylatexformat.ltx") {
-        assert!(first.passes[1].preamble_format_used, "{first:#?}");
-        assert!(first.passes[1].preamble_format_built, "{first:#?}");
-        assert!(first.passes[2].preamble_format_used, "{first:#?}");
-        assert!(!first.passes[2].preamble_format_built, "{first:#?}");
-    }
+    assert!(first.passes[1].preamble_format_used, "{first:#?}");
+    assert!(first.passes[1].preamble_format_built, "{first:#?}");
+    assert!(first.passes[2].preamble_format_used, "{first:#?}");
+    assert!(!first.passes[2].preamble_format_built, "{first:#?}");
     assert!(
         first.passes[1]
             .rerun_reasons
@@ -190,6 +184,149 @@ fn direct_runner_reruns_when_promoted_pdf_changes_standard_sidecars() {
     );
     assert!(out_dir.join("main.pdf").exists());
 
+    let _ = fs::remove_dir_all(root);
+}
+
+/// The body reports what the previous pass left in the aux file, as counter
+/// totals and TikZ positions do. LaTeX says nothing when it changes.
+fn aux_feedback_document(value: &str) -> String {
+    format!(
+        r"\documentclass{{article}}
+\begin{{document}}
+\makeatletter
+\typeout{{typeset: \ifx\kept\undefined nothing\else\kept\fi}}
+\immediate\write\@auxout{{\gdef\string\kept{{{value}}}}}
+Words.
+\end{{document}}
+"
+    )
+}
+
+fn assert_logged(out_dir: &Path, expected: &str) {
+    let log = fs::read(out_dir.join("main.log")).unwrap();
+    assert!(
+        String::from_utf8_lossy(&log)
+            .lines()
+            .any(|line| line == expected),
+        "expected {expected:?} in the log"
+    );
+}
+
+#[test]
+fn a_silent_change_in_the_aux_file_reaches_the_pdf() {
+    let _test_guard = super::lock();
+    let _environment = super::compiler_cache::bundled_environment();
+    let root = unique_temp_dir("tekai-silent-aux-change");
+    let (main, out_dir) = (root.join("main.tex"), root.join("out"));
+
+    fs::write(&main, aux_feedback_document("one")).unwrap();
+    build(&options(&main, &out_dir)).unwrap();
+    assert_logged(&out_dir, "typeset: one");
+
+    fs::write(&main, aux_feedback_document("two")).unwrap();
+    let changed = build(&options(&main, &out_dir)).unwrap();
+    assert_logged(&out_dir, "typeset: two");
+    assert_eq!(changed.tex_runs, 2, "{changed:#?}");
+
+    let edited = aux_feedback_document("two").replace("Words.", "Other words.");
+    fs::write(&main, edited).unwrap();
+    let body_edit = build(&options(&main, &out_dir)).unwrap();
+    assert_eq!(body_edit.tex_runs, 1, "{body_edit:#?}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn moved_pages_are_followed_even_when_a_duplicate_label_hides_the_warning() {
+    let _test_guard = super::lock();
+    let _environment = super::compiler_cache::bundled_environment();
+    let root = unique_temp_dir("tekai-duplicate-label");
+    let (main, out_dir) = (root.join("main.tex"), root.join("out"));
+    let document = |before: &str| {
+        format!(
+            "\\documentclass{{article}}\n\\begin{{document}}\n\\label{{twice}}\\label{{twice}}\n\
+             \\typeout{{typeset: \\pageref{{target}}}}{before}\n\\label{{target}}Here.\n\\end{{document}}\n"
+        )
+    };
+
+    fs::write(&main, document("Start.")).unwrap();
+    build(&options(&main, &out_dir)).unwrap();
+    fs::write(&main, document("Start.\\newpage")).unwrap();
+    build(&options(&main, &out_dir)).unwrap();
+
+    let aux = fs::read_to_string(out_dir.join("main.aux")).unwrap();
+    assert!(aux.contains("\\newlabel{target}{{}{2}"), "{aux}");
+    let log = String::from_utf8_lossy(&fs::read(out_dir.join("main.log")).unwrap()).to_string();
+    assert!(!log.contains("Label(s) may have changed"));
+    assert!(log.contains("multiply"), "the duplicate label is reported");
+    let shown = log
+        .lines()
+        .skip_while(|line| !line.starts_with("typeset: "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(shown.contains("{2}") || shown.contains(" 2"), "{shown}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_document_that_never_repeats_itself_still_finishes() {
+    let _test_guard = super::lock();
+    let _environment = super::compiler_cache::bundled_environment();
+    let root = unique_temp_dir("tekai-restless-aux");
+    let (main, out_dir) = (root.join("main.tex"), root.join("out"));
+    fs::write(
+        &main,
+        aux_feedback_document("\\pdfuniformdeviate 100000000"),
+    )
+    .unwrap();
+    let report = build(&options(&main, &out_dir)).unwrap();
+    assert!(report.tex_runs <= 4, "{report:#?}");
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Leftovers of an earlier run can stop TeX before it rewrites them.
+#[test]
+fn references_that_no_longer_fit_the_document_do_not_block_it() {
+    const HEADING: &str = r"\documentclass{article}
+\newcommand\mine{X}
+\begin{document}
+\tableofcontents
+\section{Title \protect\mine}\label{a}See \ref{a}.
+\end{document}
+";
+    let _test_guard = super::lock();
+    let _environment = super::compiler_cache::bundled_environment();
+    let root = unique_temp_dir("tekai-unreadable-leftovers");
+    let (main, out_dir) = (root.join("main.tex"), root.join("out"));
+    fs::create_dir(&out_dir).unwrap();
+    let authored = out_dir.join("notes.toc");
+    let other_job = out_dir.join("other.aux");
+    fs::write(&authored, "kept").unwrap();
+    fs::write(&other_job, "kept").unwrap();
+    fs::write(&main, HEADING).unwrap();
+    build(&options(&main, &out_dir)).unwrap();
+    let settled = fs::read(out_dir.join("main.aux")).unwrap();
+
+    fs::write(&main, HEADING.replace("\\mine", "\\yours")).unwrap();
+    build(&options(&main, &out_dir)).expect("the old name is only in the contents list");
+
+    fs::write(&main, HEADING).unwrap();
+    build(&options(&main, &out_dir)).unwrap();
+    // A killed run leaves an aux file that ends anywhere.
+    let label = b"\\newlabel";
+    let cut = settled
+        .windows(label.len())
+        .rposition(|bytes| bytes == label)
+        .unwrap();
+    fs::write(out_dir.join("main.aux"), &settled[..cut + 7]).unwrap();
+    fs::write(&main, HEADING.replace("See", "Read")).unwrap();
+    build(&options(&main, &out_dir)).unwrap();
+    assert_eq!(fs::read(out_dir.join("main.aux")).unwrap(), settled);
+
+    let broken = HEADING.replace("\\newcommand\\mine{X}", "");
+    fs::write(&main, broken).unwrap();
+    let error = build(&options(&main, &out_dir)).expect_err("the source itself is wrong");
+    assert!(format!("{error:#}").contains("Undefined control sequence"));
+    assert!(authored.exists() && other_job.exists());
     let _ = fs::remove_dir_all(root);
 }
 

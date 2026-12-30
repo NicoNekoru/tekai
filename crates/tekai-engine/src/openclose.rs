@@ -377,6 +377,66 @@ pub(crate) unsafe fn open_input_with_dirname(
 }
 
 pub(crate) unsafe fn open_output(f_ptr: *mut *mut FILE, fopen_mode: *const c_char) -> c_int {
+    unsafe { open_output_at(f_ptr, fopen_mode, false) }
+}
+
+/// The host asks for this when a viewer has the PDF open while TeX runs, as in
+/// a live preview. The previous document stays complete and readable until the
+/// next one has been written, and survives a run that fails.
+const STAGED_PDF_ENV: &str = "TEKAI_ENGINE_STAGED_PDF";
+
+fn pdf_is_staged() -> bool {
+    crate::environment::var_os(STAGED_PDF_ENV).as_deref() == Some(OsStr::new("1"))
+}
+
+/// Sibling of the final PDF, so publishing it is one rename on one filesystem.
+fn staged_pdf_name(name: &[u8]) -> Vec<u8> {
+    [name, b".partial"].concat()
+}
+
+/// Every name TeX reports or records remains that of the final document.
+pub(crate) unsafe fn open_pdf_output(f_ptr: *mut *mut FILE, fopen_mode: *const c_char) -> c_int {
+    unsafe { open_output_at(f_ptr, fopen_mode, pdf_is_staged()) }
+}
+
+/// Where the open PDF's bytes are, given its reported name.
+pub(crate) fn pdf_output_location(name: &CStr) -> std::io::Result<std::path::PathBuf> {
+    let bytes = if pdf_is_staged() {
+        staged_pdf_name(name.to_bytes())
+    } else {
+        name.to_bytes().to_vec()
+    };
+    crate::working_directory::resolve(Path::new(OsStr::from_bytes(&bytes)))
+}
+
+/// Replace the previous document once the new one is closed and complete.
+pub(crate) fn publish_pdf_output(name: &CStr) -> std::io::Result<()> {
+    if !pdf_is_staged() {
+        return Ok(());
+    }
+    std::fs::rename(
+        pdf_output_location(name)?,
+        crate::working_directory::resolve(Path::new(OsStr::from_bytes(name.to_bytes())))?,
+    )
+}
+
+unsafe fn open_output_stream(
+    name: *const c_char,
+    fopen_mode: *const c_char,
+    staged: bool,
+) -> *mut FILE {
+    unsafe {
+        if !staged {
+            return crate::stdio::fopen(name, fopen_mode);
+        }
+        match CString::new(staged_pdf_name(c_bytes(name))) {
+            Ok(name) => crate::stdio::fopen(name.as_ptr(), fopen_mode),
+            Err(_) => ptr::null_mut(),
+        }
+    }
+}
+
+unsafe fn open_output_at(f_ptr: *mut *mut FILE, fopen_mode: *const c_char, staged: bool) -> c_int {
     let __tekai_state_openclose: *mut crate::openclose::State =
         unsafe { crate::openclose::state() };
 
@@ -405,7 +465,7 @@ pub(crate) unsafe fn open_output(f_ptr: *mut *mut FILE, fopen_mode: *const c_cha
             *f_ptr = ptr::null_mut();
             return FALSE;
         }
-        *f_ptr = crate::stdio::fopen(fname, fopen_mode);
+        *f_ptr = open_output_stream(fname, fopen_mode, staged);
         if (*f_ptr).is_null() {
             let texmfoutput = kpse_var_value(c"TEXMFOUTPUT".as_ptr());
             if !texmfoutput.is_null() && *texmfoutput != 0 && !absolute {
@@ -417,7 +477,7 @@ pub(crate) unsafe fn open_output(f_ptr: *mut *mut FILE, fopen_mode: *const c_cha
                 if crate::lookup::can_record_output(std::path::Path::new(OsStr::from_bytes(
                     CStr::from_ptr(fname).to_bytes(),
                 ))) {
-                    *f_ptr = crate::stdio::fopen(fname, fopen_mode);
+                    *f_ptr = open_output_stream(fname, fopen_mode, staged);
                 } else {
                     eprintln!("tekai: current-pass generated-output tracking exceeds the 4 MiB limit; fallback output was not opened");
                 }

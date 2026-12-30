@@ -5,6 +5,33 @@ versioning.
 
 ## Unreleased
 
+- Rework the VS Code and Neovim integrations around saving: format on save, and
+  one Live switch that updates the complete PDF in place. See
+  [Editor integrations](docs/editors.md).
+- Add `tekai watch --report-json`, an event stream for editors and tools.
+- Add `--stdin-filepath` to `format` and `lint` for unsaved text and filters.
+- Replace the PDF atomically while watching, and keep the last good one when a
+  run fails.
+- Rebuild once, without reporting an error, when a source changes during a watch
+  build. Rebuild a corrected document in one pass after a TeX error.
+- Follow every change in the aux files with another pass, not only the ones LaTeX
+  warns about. Counter totals, TikZ positions and page numbers in a document with
+  a duplicate label could stay out of date after an edit.
+- Match pdfTeX for link colors that differ between screen and print (`ocgx2`).
+  Their references came from a draft pass, which numbers objects differently.
+- Do not use a precompiled preamble when a format file would lose part of it, such
+  as document metadata, a font map line, body color or PDF objects. This applied
+  to automatic use as well as `--precompile-preamble`. `\jobname` in such a
+  preamble is now that of the document.
+- Start over once when TeX stops inside its own leftover aux, contents or outline
+  file. Renaming a macro used in a heading, or interrupting a build, no longer
+  blocks every later build until the output folder is deleted.
+- Draw picture placeholders in fast previews in light gray instead of black.
+- Stop `watch` on Linux from taking its own reading of a source for an edit.
+- Nearly halve the filesystem checks in a cached build of a large paper. Stop
+  hashing unchanged files on every cached build after a branch switch or `touch`.
+- Fix `--precompile-preamble` builds that failed with "inputs or search
+  directories changed" after a source was rewritten with identical content.
 - Indent matched multiline square brackets in TeX arguments and standalone
   blocks. Preserve escaped delimiters, comments and verbatim text.
 - Keep cached PDF and sidecar files separate across jobs. Existing project

@@ -21,9 +21,10 @@ use tekai::config::{
 };
 use tekai::diagnostic_profile::{self, Phase};
 use tekai::lint::{
-    Diagnostic, FixReport, Severity, fix_paths, format_diagnostic, has_errors, lint_paths,
-    preview_fixes,
+    Diagnostic, FixReport, LintConfig, fix_paths, fix_text, format_diagnostic, has_errors,
+    is_lintable, lint_paths, lint_source, preview_fixes,
 };
+use tekai::report::{JsonBuildReport, JsonFormatReport, JsonLintReport};
 use tekai::watch::{WatchOptions, watch};
 
 fn main() -> Result<()> {
@@ -447,10 +448,12 @@ fn run_build(args: BuildArgs, flag_sources: BuildFlagSources) -> Result<()> {
 }
 
 fn run_lint(args: LintArgs) -> Result<()> {
-    let config = diagnostic_profile::measure(Phase::CliConfigSetup, || {
-        load_lint_config(args.config.as_deref())
-    })?;
-    let diagnostics = lint_paths(&args.paths, &config)?;
+    let config = lint_command_config(args.config.as_deref(), args.stdin_filepath.as_deref())?;
+    let diagnostics = if let Some(path) = &args.stdin_filepath {
+        lint_text(path, &read_stdin_source()?, &config)
+    } else {
+        lint_paths(&args.paths, &config)?
+    };
     if args.report_json {
         print_lint_report_json(&diagnostics)?;
     } else {
@@ -463,10 +466,75 @@ fn run_lint(args: LintArgs) -> Result<()> {
     Ok(())
 }
 
+/// File commands keep their documented `./tekai.toml` default. An editor names
+/// one source from anywhere, so that source selects its own project.
+fn lint_command_config(explicit: Option<&Path>, stdin_path: Option<&Path>) -> Result<LintConfig> {
+    diagnostic_profile::measure(Phase::CliConfigSetup, || {
+        let nearest = match (explicit, stdin_path) {
+            (None, Some(path)) => find_project_config(path),
+            _ => None,
+        };
+        load_lint_config(explicit.or(nearest.as_deref()))
+    })
+}
+
+fn read_stdin_source() -> Result<String> {
+    std::io::read_to_string(std::io::stdin()).context("failed to read TeX source from stdin")
+}
+
+fn lint_text(path: &Path, source: &str, config: &LintConfig) -> Vec<Diagnostic> {
+    if is_lintable(path) {
+        lint_source(path, source, config)
+    } else {
+        Vec::new()
+    }
+}
+
+/// A filter for editors. Its result is the text, so diagnostics that formatting
+/// cannot repair are reported without failing the command.
+fn run_format_stdin(args: &FormatArgs, path: &Path) -> Result<()> {
+    let config = lint_command_config(args.config.as_deref(), Some(path))?;
+    let source = read_stdin_source()?;
+    let (formatted, fixes) = fix_text(path, &source, &config);
+    let changed = if fixes > 0 {
+        vec![path.to_path_buf()]
+    } else {
+        Vec::new()
+    };
+    if args.report_json {
+        let result = if args.check { &source } else { &formatted };
+        let diagnostics = lint_text(path, result, &config);
+        let (applied, available) = if args.check { (0, fixes) } else { (fixes, 0) };
+        println!(
+            "{}",
+            serde_json::to_string(&JsonFormatReport {
+                check: args.check,
+                fixes_applied: applied,
+                // Nothing on disk changed. The caller owns the text.
+                files_changed: Vec::new(),
+                fixes_available: available,
+                files_would_change: if args.check { changed } else { Vec::new() },
+                formatted: (!args.check).then_some(formatted),
+                lint: JsonLintReport::from(diagnostics.as_slice()),
+            })?
+        );
+    } else if !args.check {
+        use std::io::Write;
+        std::io::stdout().write_all(formatted.as_bytes())?;
+    } else if fixes > 0 && !args.quiet {
+        eprintln!("would format {}", path.display());
+    }
+    if args.check && fixes > 0 {
+        exit_with_profile(1);
+    }
+    Ok(())
+}
+
 fn run_format(args: FormatArgs) -> Result<()> {
-    let config = diagnostic_profile::measure(Phase::CliConfigSetup, || {
-        load_lint_config(args.config.as_deref())
-    })?;
+    if let Some(path) = &args.stdin_filepath {
+        return run_format_stdin(&args, path);
+    }
+    let config = lint_command_config(args.config.as_deref(), None)?;
     let (applied, available) = if args.check {
         (FixReport::default(), preview_fixes(&args.paths, &config)?)
     } else {
@@ -480,6 +548,7 @@ fn run_format(args: FormatArgs) -> Result<()> {
             files_changed: applied.files_changed,
             fixes_available: available.fixes_available,
             files_would_change: available.files_would_change,
+            formatted: None,
             lint: JsonLintReport::from(diagnostics.as_slice()),
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -579,11 +648,22 @@ fn run_watch(args: WatchArgs, flag_sources: BuildFlagSources) -> Result<()> {
         .unwrap_or_else(|| document_root(&args.main));
     let mut build_options =
         build_options(args.main.clone(), args.flags, &config.build, flag_sources);
+    if args.report_json {
+        build_options.quiet = true;
+        build_options.print_command = false;
+    }
     let final_build_options = args.final_after_idle_ms.map(|_| build_options.clone());
     if args.preview {
         build_options.once = true;
         build_options.fast = true;
         build_options.precompile_preamble = true;
+    }
+    // A reader usually has this PDF open. Replace it only with a complete new
+    // one, and keep the last good document when a run fails. Ordinary builds
+    // still remove it on failure, so scripts cannot pick up an outdated file.
+    // SAFETY: no watcher thread or child process has started yet.
+    unsafe {
+        std::env::set_var("TEKAI_ENGINE_STAGED_PDF", "1");
     }
     drop(setup);
     watch(WatchOptions {
@@ -595,6 +675,7 @@ fn run_watch(args: WatchArgs, flag_sources: BuildFlagSources) -> Result<()> {
         lint_config: config.lint,
         lint: !args.no_lint,
         fail_on_warnings: args.lint_flags.should_fail_on_warnings(),
+        report_json: args.report_json,
     })
 }
 
@@ -804,155 +885,12 @@ fn build_report_detail(report: &tekai::compiler::BuildReport) -> String {
     }
 }
 
-#[derive(Serialize)]
-struct JsonBuildReport {
-    pdf_path: Option<String>,
-    elapsed_ms: f64,
-    tex_runs: usize,
-    draft_tex_runs: usize,
-    final_tex_runs: usize,
-    pdf_tex_runs: usize,
-    passes: Vec<JsonTexPassReport>,
-    bibliography_runs: usize,
-    index_runs: usize,
-    external_runs: usize,
-    skipped: bool,
-    draft_prepass_used: bool,
-    aux_preflight_used: bool,
-    preamble_format_used: bool,
-    preamble_format_built: bool,
-}
-
-#[derive(Serialize)]
-struct JsonTexPassReport {
-    draft: bool,
-    pdf_output: bool,
-    elapsed_ms: f64,
-    tex_elapsed_ms: f64,
-    aux_elapsed_ms: f64,
-    rerun_reasons: Vec<String>,
-    aux_outputs_changed: bool,
-    generated_outputs_changed: bool,
-    generated_inputs_unread: bool,
-    preamble_format_used: bool,
-    preamble_format_built: bool,
-    bibliography_runs: usize,
-    index_runs: usize,
-    external_runs: usize,
-}
-
-impl From<&tekai::compiler::BuildReport> for JsonBuildReport {
-    fn from(report: &tekai::compiler::BuildReport) -> Self {
-        Self {
-            pdf_path: report
-                .pdf_path
-                .as_ref()
-                .map(|path| path.display().to_string()),
-            elapsed_ms: report.elapsed.as_secs_f64() * 1000.0,
-            tex_runs: report.tex_runs,
-            draft_tex_runs: report.draft_tex_runs,
-            final_tex_runs: report.final_tex_runs,
-            pdf_tex_runs: report.pdf_tex_runs,
-            passes: report
-                .passes
-                .iter()
-                .map(|pass| JsonTexPassReport {
-                    draft: pass.draft,
-                    pdf_output: pass.pdf_output,
-                    elapsed_ms: pass.elapsed.as_secs_f64() * 1000.0,
-                    tex_elapsed_ms: pass.tex_elapsed.as_secs_f64() * 1000.0,
-                    aux_elapsed_ms: pass.aux_elapsed.as_secs_f64() * 1000.0,
-                    rerun_reasons: pass.rerun_reasons.clone(),
-                    aux_outputs_changed: pass.aux_outputs_changed,
-                    generated_outputs_changed: pass.generated_outputs_changed,
-                    generated_inputs_unread: pass.generated_inputs_unread,
-                    preamble_format_used: pass.preamble_format_used,
-                    preamble_format_built: pass.preamble_format_built,
-                    bibliography_runs: pass.bibliography_runs,
-                    index_runs: pass.index_runs,
-                    external_runs: pass.external_runs,
-                })
-                .collect(),
-            bibliography_runs: report.bibliography_runs,
-            index_runs: report.index_runs,
-            external_runs: report.external_runs,
-            skipped: report.skipped,
-            draft_prepass_used: report.draft_prepass_used,
-            aux_preflight_used: report.aux_preflight_used,
-            preamble_format_used: report.preamble_format_used,
-            preamble_format_built: report.preamble_format_built,
-        }
-    }
-}
-
 fn print_build_report_json(report: &tekai::compiler::BuildReport) -> Result<()> {
     let json = diagnostic_profile::measure(Phase::CliReportSerialization, || {
         serde_json::to_string_pretty(&JsonBuildReport::from(report))
     })?;
     println!("{json}");
     Ok(())
-}
-
-#[derive(Serialize)]
-struct JsonLintReport {
-    diagnostics: Vec<JsonDiagnostic>,
-    error_count: usize,
-    warning_count: usize,
-}
-
-#[derive(Serialize)]
-struct JsonFormatReport {
-    check: bool,
-    fixes_applied: usize,
-    files_changed: Vec<PathBuf>,
-    fixes_available: usize,
-    files_would_change: Vec<PathBuf>,
-    #[serde(flatten)]
-    lint: JsonLintReport,
-}
-
-#[derive(Serialize)]
-struct JsonDiagnostic {
-    path: String,
-    line: usize,
-    column: usize,
-    severity: &'static str,
-    rule: &'static str,
-    message: String,
-    help: Option<String>,
-}
-
-impl From<&Diagnostic> for JsonDiagnostic {
-    fn from(diagnostic: &Diagnostic) -> Self {
-        Self {
-            path: diagnostic.path.display().to_string(),
-            line: diagnostic.line,
-            column: diagnostic.column,
-            severity: match diagnostic.severity {
-                Severity::Warning => "warning",
-                Severity::Error => "error",
-            },
-            rule: diagnostic.rule,
-            message: diagnostic.message.clone(),
-            help: diagnostic.help.clone(),
-        }
-    }
-}
-
-impl From<&[Diagnostic]> for JsonLintReport {
-    fn from(diagnostics: &[Diagnostic]) -> Self {
-        Self {
-            diagnostics: diagnostics.iter().map(JsonDiagnostic::from).collect(),
-            error_count: diagnostics
-                .iter()
-                .filter(|diagnostic| diagnostic.severity == Severity::Error)
-                .count(),
-            warning_count: diagnostics
-                .iter()
-                .filter(|diagnostic| diagnostic.severity == Severity::Warning)
-                .count(),
-        }
-    }
 }
 
 fn print_lint_report_json(diagnostics: &[Diagnostic]) -> Result<()> {
