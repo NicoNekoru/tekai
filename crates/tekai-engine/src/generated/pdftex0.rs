@@ -43,7 +43,7 @@ pub use crate::utils::{
     extxnoverd, garbagewarning, getllx, getlly, getresnameprefix, geturx, getury, libpdffinish,
     matrixrecalculate, matrixtransformrect, matrixused, newcolorstack, pdfsetmatrix,
     pdfshipoutbegin, pdfshipoutend, printID, printIDalt, printcreationdate, printmoddate,
-    removepdffile, setjobid, unescapehex, writestreamlength,
+    publishpdffile, removepdffile, setjobid, unescapehex, writestreamlength,
 };
 
 use crate::byte_string::strlen;
@@ -75,7 +75,7 @@ use crate::generated::pdftexini::{prefixedcommand, zdomarks, zlinebreak};
 use crate::generated::pdftexextra::{
     close_file_or_pipe, input_line, open_in_or_pipe, open_out_or_pipe,
 };
-use crate::openclose::{open_input, open_output};
+use crate::openclose::{open_input, open_output, open_pdf_output};
 use crate::stdio::{exit, feof, fflush, fputs, fwrite, perror, putc};
 use crate::web2c::{eof, uexit, zround};
 
@@ -23123,9 +23123,10 @@ pub unsafe fn convtoks() {
             }
             zprint(312 as ::core::ffi::c_int);
         }
-        33 => {
-            zprint((*__tekai_state_generated_pdftexextra).jobname);
-        }
+        33 => match crate::format_state::document_job_name() {
+            Some(name) => name.into_iter().for_each(|byte| zprintchar(byte)),
+            None => zprint((*__tekai_state_generated_pdftexextra).jobname),
+        },
         _ => {}
     }
     (*__tekai_state_generated_pdftexextra).selector = oldsetting_0;
@@ -32365,7 +32366,7 @@ pub unsafe fn ensurepdfopen() {
     }
     zpackjobname(1030 as ::core::ffi::c_int);
     if (*__tekai_state_generated_pdftexextra).fixedpdfdraftmode == 0 as ::core::ffi::c_int {
-        while open_output(
+        while open_pdf_output(
             &raw mut (*__tekai_state_generated_pdftexextra).pdffile,
             FOPEN_WBIN_MODE.as_ptr(),
         ) == 0
@@ -64125,6 +64126,7 @@ pub unsafe fn itsallover() -> boolean {
             Result = true_0 as boolean;
             return Result;
         }
+        crate::format_state::note_page_material();
         backinput();
         (*__tekai_state_generated_pdftexextra).prevtail =
             (*__tekai_state_generated_pdftexextra).curlist.tailfield;
@@ -77197,6 +77199,7 @@ pub unsafe fn doextension() {
             (*__tekai_state_generated_pdftexextra).randomseed =
                 (*__tekai_state_generated_pdftexextra).curval as scaled;
             zinitrandoms((*__tekai_state_generated_pdftexextra).randomseed);
+            crate::format_state::note(r"\pdfsetrandomseed");
         }
         39 => {
             glyphtounicode();
@@ -83007,6 +83010,7 @@ pub unsafe fn closefilesandterminate() {
                     == 0 as ::core::ffi::c_int
                 {
                     close_file_or_pipe((*__tekai_state_generated_pdftexextra).pdffile as *mut FILE);
+                    publishpdffile();
                 } else {
                     zpdfwarning(
                         0 as ::core::ffi::c_int,

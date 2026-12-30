@@ -95,6 +95,9 @@ tekai format path/to/paper --check --config path/to/paper/tekai.toml
 tekai watch path/to/main.tex \
   --preview --final-after-idle-ms 1500 --allow-warnings
 
+# Rebuild the exact PDF on every save.
+tekai watch path/to/main.tex --allow-warnings
+
 # Emit a machine-readable build report.
 tekai build path/to/main.tex --report-json
 
@@ -108,16 +111,17 @@ preview, cache, configuration, and lint reference.
 
 ## Editor integrations
 
-First-party subprojects provide the same lint/build/preview loop inside VS Code
-and Neovim:
+First-party subprojects provide the same loop inside VS Code and Neovim. Turn
+Live on once. Each save then formats the source, refreshes diagnostics, and
+updates the complete PDF in place:
 
-- [`editors/vscode`](editors/vscode/README.md) publishes Tekai diagnostics to
-  the Problems panel and can render a refreshing PDF preview tab;
-- [`editors/nvim`](editors/nvim/README.md) publishes through `vim.diagnostic`
-  and drives a configurable external PDF viewer.
+- [`editors/vscode`](editors/vscode/README.md) shows the PDF in a tab beside the
+  source and reports problems in the Problems panel;
+- [`editors/nvim`](editors/nvim/README.md) uses `vim.diagnostic`, a statusline
+  component, and Skim, Sioyek, Zathura, or any other viewer.
 
-Both integrations support exact builds, fast one-shot previews, live
-`watch --preview`, configurable root files, and `% !TEX root = ...` comments.
+Both support source/PDF navigation, one-shot builds and checks, configurable
+root files, and `% !TEX root = ...` comments.
 See [Editor integrations](docs/editors.md) for their shared CLI contract.
 
 ## Build modes
@@ -247,7 +251,7 @@ Historical evidence and known limits are recorded in these reports.
 | `crates/tekai-engine` | Self-contained exact typesetting engine. |
 | `crates/tekai-pdftex` | Active experimental expansion core and approximate renderer. |
 | `editors/vscode` | VS Code diagnostics, builds, and embedded/system PDF preview. |
-| `editors/nvim` | Neovim diagnostics, commands, and live external PDF preview. |
+| `editors/nvim` | Neovim formatting, diagnostics, and live external PDF preview. |
 | `tests` | CLI and document-workflow integration tests. |
 | `examples` | Minimal, BibLaTeX, and two large real-paper fixtures. |
 

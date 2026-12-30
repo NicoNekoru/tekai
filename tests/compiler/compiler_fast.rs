@@ -593,15 +593,7 @@ fn fast_preview_disables_tikz_externalization_without_shell_escape() {
 #[test]
 fn draft_prepass_precompile_preamble_builds_format_for_final_pass() {
     let _test_guard = super::lock();
-    if !command_available("pdflatex")
-        || !tex_file_available("mylatexformat.ltx")
-        || !tex_file_available("mwe/example-image.pdf")
-    {
-        eprintln!(
-            "skipping draft precompiled preamble test; pdflatex, mylatexformat, or mwe image is unavailable"
-        );
-        return;
-    }
+    let _environment = super::compiler_cache::bundled_environment();
 
     let root = unique_temp_dir("tekai-draft-precompile-preamble-test");
     let main = root.join("main.tex");
@@ -609,9 +601,10 @@ fn draft_prepass_precompile_preamble_builds_format_for_final_pass() {
     let out_dir = root.join("out");
     fs::write(
         &main,
-        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{example-image}\n\\section{A}\\label{s:a}\nSee Section~\\ref{s:a} and \\cite{x}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n",
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{figure}\n\\section{A}\\label{s:a}\nSee Section~\\ref{s:a} and \\cite{x}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n",
     )
     .expect("failed to write test document");
+    fs::write(root.join("figure.png"), super::RED_PIXEL).unwrap();
     fs::write(
         &bibliography,
         "@article{x, author={A. Author}, title={Title}, journal={Journal}, year={2024}}\n",
@@ -642,15 +635,7 @@ fn draft_prepass_precompile_preamble_builds_format_for_final_pass() {
 #[test]
 fn draft_prepass_opportunistically_builds_safe_preamble_format_for_final_pass() {
     let _test_guard = super::lock();
-    if !command_available("pdflatex")
-        || !tex_file_available("mylatexformat.ltx")
-        || !tex_file_available("mwe/example-image.pdf")
-    {
-        eprintln!(
-            "skipping opportunistic preamble test; pdflatex, mylatexformat, or mwe image is unavailable"
-        );
-        return;
-    }
+    let _environment = super::compiler_cache::bundled_environment();
 
     let root = unique_temp_dir("tekai-draft-opportunistic-preamble-test");
     let main = root.join("main.tex");
@@ -658,9 +643,10 @@ fn draft_prepass_opportunistically_builds_safe_preamble_format_for_final_pass() 
     let out_dir = root.join("out");
     fs::write(
         &main,
-        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{example-image}\n\\section{A}\\label{s:a}\nSee Section~\\ref{s:a} and \\cite{x}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n",
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{figure}\n\\section{A}\\label{s:a}\nSee Section~\\ref{s:a} and \\cite{x}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n",
     )
     .expect("failed to write test document");
+    fs::write(root.join("figure.png"), super::RED_PIXEL).unwrap();
     fs::write(
         &bibliography,
         "@article{x, author={A. Author}, title={Title}, journal={Journal}, year={2024}}\n",

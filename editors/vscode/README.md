@@ -1,15 +1,43 @@
 # Tekai for VS Code
 
-LaTeX diagnostics, builds, live preview, and PDF navigation powered by Tekai.
-Use it alone or alongside LaTeX Workshop's editing tools. No latexmk or language
-server is required.
+Write, save, and see the exact PDF beside your source. Use it alone or alongside
+LaTeX Workshop's editing tools. No latexmk or language server is required.
+
+## The one thing to know
+
+Open a TeX file and press the preview button in its title bar, or
+Cmd+Alt+W (Ctrl+Alt+W). That turns **Live** on. From then on, each save:
+
+1. tidies the source with Tekai's safe fixes;
+2. refreshes the lint results in Problems;
+3. rebuilds the complete PDF and swaps it in place, at the position you were
+   reading.
+
+Live stays on until you turn it off, including after you reopen the window. It
+also follows figures, bibliographies, and other inputs that change outside the
+editor, and restarts by itself when you save `tekai.toml`.
+
+The status bar has one Tekai item. It answers one question: is this PDF the
+document I wrote?
+
+| Status | Meaning |
+| --- | --- |
+| `○ Tekai` | Live is off. |
+| `● Live 0.8 s` | The PDF is current. The last update took 0.8 seconds. |
+| `⟳ Live` | An update is running. |
+| `⊗ PDF not updated intro.tex:12` | The build failed there. The last good PDF stays open. |
+
+Click it for every other action. When a build fails, the PDF shows the error in
+a banner. Click the banner to go to the line.
 
 ## Features
 
-- Lint diagnostics on open/save and an explicit check-before-build command.
-- Exact builds, fast one-shot builds, and live previews with exact idle builds.
-- Bundled PDF.js preview with selectable text, links, search, zoom, page controls,
-  automatic refresh, and retained scroll position. No CDN or local HTTP server.
+- Live exact PDF updates on save, plus one-shot builds and checks.
+- Format on save, Format Document, and a quick fix, all using the same safe
+  fixes as `tekai format`.
+- Lint diagnostics on open/save and compiler errors at their source line.
+- Bundled PDF.js preview with selectable text, links, search, zoom, and page
+  controls. Updates never flash or lose your place. No CDN or local HTTP server.
 - Forward SyncTeX from the cursor and inverse SyncTeX by double-clicking the PDF.
 - Project-aware citation completion for BibTeX and BibLaTeX. Search by key,
   author, year, or title; accepting a result inserts only the citation key.
@@ -38,11 +66,13 @@ and SyncTeX work in every mode.
 cd editors/vscode
 npm ci
 npm run package
-code --install-extension tekai-0.3.4.vsix --force
+code --install-extension tekai-0.4.0.vsix --force
 ```
 
 Install the CLI first (`brew install NicoNekoru/tap/tekai`) or set
-`tekai.executable` to an absolute development build. SyncTeX navigation also needs
+`tekai.executable` to an absolute development build. Live and formatting need the
+CLI from this checkout or a release after 0.6.1. With an older one, Tekai says how
+to upgrade, and one-shot builds, checks, and lint keep working. SyncTeX navigation also needs
 the `synctex` command-line utility, available with TeX Live or as a standalone
 build from [the SyncTeX project](https://github.com/jlaurens/synctex).
 Set `tekai.synctex.executable` if it is not on VS Code's PATH. On macOS,
@@ -121,6 +151,34 @@ with `ctrl` on Windows/Linux:
 ]
 ```
 
+## Formatting on save
+
+Saving a `.tex`, `.ltx`, or `.cls` file applies Tekai's safe fixes: indentation
+and math delimiters, following `[lint]` in the nearest `tekai.toml`. Only the
+characters that differ are edited, so the cursor, selections, and folds stay
+put. One undo reverses it. Timed auto save (`files.autoSave: afterDelay`) never
+reformats, because it can fire in the middle of a word.
+
+In a project without a `tekai.toml`, Tekai says so the first time a save changes
+the source, and offers **Undo and Turn Off Here**. The setting is
+`tekai.format.onSave`. You can also switch it from the status bar menu.
+
+Format Document uses the same fixes. With LaTeX Workshop enabled, Format Document
+follows `tekai.languageFeatures`, while format on save works either way. If you
+already use `editor.formatOnSave` with Tekai as the default formatter, the source
+is formatted once, by VS Code. See
+[the formatting reference](../../docs/usage.md#formatting) for the exact fixes.
+
+## Live modes
+
+`tekai.live.mode` is `exact` by default: each save rebuilds the complete, final
+PDF. It shares its cache with `Build PDF`, so an explicit build afterwards only
+confirms that nothing changed.
+
+Set it to `fast` for documents whose exact build is too slow to wait for. Each
+save then first shows only the paragraphs around the edit, with placeholder
+graphics. The complete PDF returns after `tekai.preview.finalAfterIdleMs`.
+
 ## Commands
 
 ### Project configuration
@@ -135,7 +193,7 @@ directory in Tekai output. Nearest configs replace parent configs, not merge.
 `tekai.configFile` takes precedence and accepts an absolute path or a path
 relative to the containing workspace. Configs are read afresh on each command.
 Saving a TOML file refreshes lint diagnostics for open TeX files unless lint is
-manual. A running watch process must be restarted to pick up config edits.
+manual, and restarts Live with the new settings.
 Invalid configs report an error instead of silently falling back to defaults.
 
 Compiler/linter settings come from TOML; VS Code still controls editor behavior
@@ -148,14 +206,18 @@ stays in TOML.
 
 | Command | macOS shortcut | Windows/Linux shortcut |
 | --- | --- | --- |
+| `Tekai: Toggle Live` | Cmd+Alt+W | Ctrl+Alt+W |
+| `Tekai: Show Cursor in PDF` | Cmd+Alt+J | Ctrl+Alt+J |
 | `Tekai: Build PDF` | Cmd+Alt+B | Ctrl+Alt+B |
 | `Tekai: Check, Build, and Open PDF` | Cmd+Alt+C | Ctrl+Alt+C |
-| `Tekai: SyncTeX: Show Cursor in PDF` | Cmd+Alt+J | Ctrl+Alt+J |
-| `Tekai: Toggle Live Preview` | Cmd+Alt+W | Ctrl+Alt+W |
 
-The Command Palette also includes lint-file/workspace, fast preview, start/stop
-watching, open last PDF, show output, and check installation. Build, live preview,
-and forward-sync buttons appear in the TeX editor title.
+The editor title shows Live, and Show Cursor in PDF once there is a PDF. Build
+and check are in its overflow menu. The Command Palette also includes format,
+lint-file/workspace, go to build error, choose main document, fast preview, open
+PDF, show output, and check installation.
+
+In a workspace with several papers, Tekai asks once which document to build and
+remembers the answer. `Tekai: Choose Main Document` changes it.
 
 Explicit builds save dirty TeX/BibTeX sources in the current workspace. Checks
 replace Tekai's diagnostics with the exact source graph that gated the build.
@@ -166,7 +228,7 @@ Choose **Build with Warnings Once** in the warning notification or run
 `Tekai: Check and Build with Warnings Once` to allow warnings for that build.
 The next ordinary check remains strict, and lint errors always block checks.
 For a persistent override, set `tekai.check.extraArgs: ["--allow-warnings"]`.
-Live preview permits warnings.
+Lint never stops Live from updating the PDF.
 All build modes emit SyncTeX maps unless `tekai.synctex.enabled` is false.
 An older PDF may have no map. Open its root TeX file and run `Tekai: Build PDF`,
 then navigate in the PDF opened by that build. Forward sync rebuilds a missing
@@ -179,9 +241,10 @@ text; Enter and Shift+Enter move between matches. PDFs refresh after rebuilds
 without resetting zoom and scroll. Remembered root/PDF pairs survive window
 reloads and respect custom output paths returned by Tekai.
 
-Failed reloads keep the previous PDF visible, with a notice that it is stale.
-The viewer reads a complete snapshot before replacing it, so a failed build
-cannot break later page loads in the previous PDF.
+A new PDF is laid out and drawn behind the current one, then takes its place.
+Failed builds keep the previous PDF visible, with a notice that it is stale.
+While Live is on, the PDF file itself is also only ever replaced by a complete
+one, so other viewers and a reopened window never see a partial document.
 
 Compiler errors appear in Problems with their source file and line when using
 the CLI built from this checkout. Its quiet/JSON failure output includes the
@@ -206,15 +269,6 @@ Use `tekai.preview.viewer = "external"` to open normal builds in the system
 viewer. Embedded SyncTeX navigation still uses the Tekai tab. Restricted Mode
 permits completion and PDF viewing but never launches compiler or SyncTeX
 processes.
-
-## Source formatting
-
-For safe lint fixes without a build, save your buffers and run
-`tekai format FILE --config path/to/tekai.toml` in a terminal.
-Use `--check` for a read-only check. This CLI command is separate from VS Code's
-Format Document action and does not add a formatting provider. See
-[the formatting reference](../../docs/usage.md#formatting) for supported fixes
-and exit policy.
 
 ## Development
 

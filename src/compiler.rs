@@ -6,6 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,14 +16,17 @@ use anyhow::{Context, Result, anyhow, bail};
 use glob::{MatchOptions, glob_with};
 use serde::{Deserialize, Serialize};
 
+#[path = "warm_inputs.rs"]
+mod warm_inputs;
+
 // Old PDFs can contain the previous Type 1 encoding and Unicode mappings.
 // Dotted TeX inputs and package lookup also changed for precompiled roots.
-const BUILD_STATE_VERSION: u32 = 46;
+const BUILD_STATE_VERSION: u32 = 47;
 const BIB_STATE_VERSION: u32 = 12;
 const INDEX_STATE_VERSION: u32 = 11;
 const SPLIT_INDEX_STATE_VERSION: u32 = 1;
 const EXTERNAL_TOOL_STATE_VERSION: u32 = 2;
-const PREAMBLE_FORMAT_STATE_VERSION: u32 = 3;
+const PREAMBLE_FORMAT_STATE_VERSION: u32 = 4;
 // Earlier shared entries could contain sidecars belonging to other jobs.
 const SETTLED_AUX_CACHE_STATE_VERSION: u32 = 6;
 
@@ -181,6 +185,25 @@ pub struct BuildOptions {
     pub print_command: bool,
 }
 
+/// The build finished, but a source changed while TeX was reading it.
+/// Live rebuilds treat this as a superseded result, not a document error.
+#[derive(Debug)]
+pub(crate) struct InputsChanged {
+    path: String,
+}
+
+impl std::fmt::Display for InputsChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "inputs or search directories changed during compilation at {}. The PDF may be outdated, rerun the build",
+            self.path
+        )
+    }
+}
+
+impl std::error::Error for InputsChanged {}
+
 impl BuildOptions {
     pub fn for_main(main: impl Into<PathBuf>) -> Self {
         Self {
@@ -254,6 +277,12 @@ struct BuildState {
 struct PreambleFormatState {
     version: u32,
     mode_key: String,
+    /// Local date the preamble ran on. It may have stored `\today` or `\year`.
+    built_on: String,
+    /// What a format of this preamble would lose. Unless empty there is no
+    /// format, and the record only saves trying again until an input changes.
+    #[serde(default)]
+    lost: Vec<String>,
     inputs: Vec<FileFingerprint>,
 }
 
@@ -286,6 +315,74 @@ impl Drop for SettledAuxCacheSnapshot {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Keeps a settled document cheap to rebuild when an attempt fails.
+///
+/// TeX overwrites its references while it reads them, so an error halfway
+/// leaves truncated sidecars and the corrected document would have to converge
+/// from the start. Put the last settled sidecars back instead, next to a state
+/// that describes this document but can never count as a finished build.
+struct SettledRestart {
+    snapshot: SettledAuxCacheSnapshot,
+    out_dir: PathBuf,
+    state_path: PathBuf,
+    state: BuildState,
+    armed: bool,
+}
+
+impl SettledRestart {
+    fn capture(
+        direct: DirectContext<'_>,
+        state_path: &Path,
+        previous: &BuildState,
+    ) -> Result<Option<Self>> {
+        let Some(mut files) = direct_settled_sidecars(direct)? else {
+            return Ok(None);
+        };
+        // The recorder names the sidecars. A truncated one would hide some of
+        // them from the next attempt.
+        let fls = direct.out_dir.join(format!("{}.fls", direct.job_name));
+        files.extend(settled_cache_file(direct.out_dir, &fls));
+        Ok(Some(Self {
+            snapshot: snapshot_settled_cache_files(files)?,
+            out_dir: direct.out_dir.to_path_buf(),
+            state_path: state_path.to_path_buf(),
+            state: unfinished_build_state(previous.clone()),
+            armed: true,
+        }))
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SettledRestart {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Best effort. Without it the next build only takes more passes, and
+        // the error already on its way to the user matters more.
+        let restored = self.snapshot.files.iter().all(|file| {
+            copy_artifact_atomically(&file.source, &self.out_dir.join(&file.relative)).is_ok()
+        });
+        if restored && let Ok(source) = serde_json::to_vec(&self.state) {
+            let _ = write_state_atomically(&self.state_path, &source);
+        }
+    }
+}
+
+/// Retains the known dependencies for the watcher and for unchanged content
+/// hashes. The added claim that the root directory does not exist is false on
+/// every machine and in every version that reads this state.
+fn unfinished_build_state(mut state: BuildState) -> BuildState {
+    let never_fresh = lookup_absence_fingerprint(Path::new("/"), false);
+    if !state.inputs.contains(&never_fresh) {
+        state.inputs.push(never_fresh);
+    }
+    state
 }
 
 #[derive(Debug, Clone)]
@@ -383,6 +480,43 @@ impl BuildGeneration {
         })
     }
 
+    // Both a successful pass and a failed pass can install previously
+    // unused packages. Only an exact publication receipt explains a new
+    // file identity. Editing or replacing that package invalidates it.
+    fn input_changed_since_start(
+        &self,
+        path: &Path,
+        identity: tekai_engine::file_identity::ChangeIdentity,
+    ) -> bool {
+        let (_, _, seconds, nanos) = identity;
+        let changed_ns = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+        changed_ns < 0
+            || (changed_ns as u128 >= self.started_ns
+                && !tekai_engine::runtime::published_input(path, identity))
+    }
+
+    fn source_edited_since_start(&self, main: &Path) -> Option<String> {
+        let edited = |path: &Path| {
+            // Replacing a file by name can leave a moment without it.
+            file_metadata_fingerprint(path).is_ok_and(|metadata| {
+                metadata.is_none_or(|metadata| {
+                    metadata
+                        .identity
+                        .is_some_and(|identity| self.input_changed_since_start(path, identity))
+                })
+            })
+        };
+        // A missing or changed root can make the dependency walk fail.
+        if edited(main) {
+            return Some(main.display().to_string());
+        }
+        source_seed_dependency_paths(main)
+            .ok()?
+            .into_iter()
+            .find(|path| path != main && edited(path))
+            .map(|path| path.display().to_string())
+    }
+
     #[cfg(test)]
     fn validate(&self, inputs: &[FileFingerprint]) -> Result<bool> {
         Ok(self.validation_failure(inputs)?.is_none())
@@ -422,18 +556,14 @@ impl BuildGeneration {
             if is_owned_generated_format(path, &self.owned_format_directories) {
                 continue;
             }
-            let Some(identity @ (_, _, seconds, nanos)) = metadata.identity else {
+            let Some(identity) = metadata.identity else {
                 // Without a reliable change timestamp, bytes observed after
                 // the engine exits cannot prove what the engine consumed;
                 // publication declines these generations rather than failing
                 // an otherwise successful uncached build.
                 continue;
             };
-            let changed_ns = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
-            if changed_ns < 0
-                || (changed_ns as u128 >= self.started_ns
-                    && !tekai_engine::runtime::published_input(path, identity))
-            {
+            if self.input_changed_since_start(path, identity) {
                 return Ok(Some(input.path.clone()));
             }
         }
@@ -1542,8 +1672,10 @@ fn tekai_pdftex_direct_build(options: &BuildOptions) -> Result<BuildReport> {
     if !options.force
         && direct_artifacts_exist(options, &out_dir, &job_name, &pdf_path)
         && let Some(state) = compatible_previous_build_state
-        && build_state_inputs_are_fresh(state, &mut build_state_input_freshness)?
+        && let Some(reverified) =
+            fresh_build_state_inputs(&state.inputs, &mut build_state_input_freshness)?
     {
+        refresh_build_state_metadata(&state_path, state, reverified);
         diagnostic_profile::count(Counter::WarmCacheHits, 1);
         return Ok(BuildReport {
             elapsed: started.elapsed(),
@@ -1696,8 +1828,10 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
     if !options.force
         && direct_artifacts_exist(options, &out_dir, &job_name, &pdf_path)
         && let Some(state) = compatible_previous_build_state
-        && build_state_inputs_are_fresh(state, &mut build_state_input_freshness)?
+        && let Some(reverified) =
+            fresh_build_state_inputs(&state.inputs, &mut build_state_input_freshness)?
     {
+        refresh_build_state_metadata(&state_path, state, reverified);
         diagnostic_profile::count(Counter::WarmCacheHits, 1);
         return Ok(BuildReport {
             elapsed: started.elapsed(),
@@ -1734,6 +1868,9 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
     let mut preamble_format_inputs = Vec::new();
     let mut pending_preamble_format: Option<PreambleFormatBuildHandle> = None;
     let mut last_generated_outputs: Option<Vec<GeneratedOutputFingerprint>> = None;
+    let mut stale_feedback_reruns = 0_usize;
+    let mut leftovers_discarded = false;
+    let mut shipped_bibliography_refused = false;
     let mut stable_full_layout_no_pdf_rerun_passes = 0_usize;
     let mut stable_standard_file_churn_no_pdf_rerun_passes = 0_usize;
     let mut accept_stale_final_pdf_after_draft = restored_aux_cache_accepts_stale_final_pdf;
@@ -1883,6 +2020,10 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
         )?;
     }
 
+    let settled_restart = match compatible_previous_build_state {
+        Some(previous) if !options.once => SettledRestart::capture(direct, &state_path, previous)?,
+        _ => None,
+    };
     let build_settled = loop {
         let draft_graphics = !options.fast
             && !options.once
@@ -1947,6 +2088,12 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
         } else {
             None
         };
+        let feedback_before = match &standard_rerun_outputs_before {
+            Some(standard) if !draft_graphics && !suppress_pdf_output => Some(
+                PassFeedback::capture(standard, &doc_dir, &out_dir, &job_name)?,
+            ),
+            _ => None,
+        };
         let sidecar_cache_before_pdf =
             if !draft_graphics && !suppress_pdf_output && accept_stale_final_pdf_after_draft {
                 snapshot_settled_aux_cache_files(direct)?
@@ -1965,7 +2112,7 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
         } else {
             PreambleFormatOverride::Auto
         };
-        let tex_invocation = run_tex_direct(
+        let tex_invocation = match run_tex_direct(
             &doc_dir,
             &file_name,
             &job_name,
@@ -1974,7 +2121,27 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
             options,
             run_mode,
             preamble_override,
-        )?;
+        ) {
+            Ok(invocation) => invocation,
+            Err(error) => {
+                // TeX can read a file while an editor is replacing it. An error
+                // in that mixture says nothing about the document the author saved.
+                if let Some(path) = generation.source_edited_since_start(&main) {
+                    return Err(InputsChanged { path }.into());
+                }
+                if !leftovers_discarded && discard_unreadable_leftovers(&out_dir, &job_name)? {
+                    leftovers_discarded = true;
+                    last_generated_outputs = None;
+                    if !options.quiet {
+                        eprintln!(
+                            "note: starting over without the previous references, which no longer fit the document"
+                        );
+                    }
+                    continue;
+                }
+                return Err(error);
+            }
+        };
         let fls_path = out_dir.join(format!("{job_name}.fls"));
         if fls_path.is_file() {
             let mut observations = aux_session_cache
@@ -2065,7 +2232,19 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
                 false
             };
 
-        let rerun_reasons = tex_rerun_reasons(&out_dir.join(format!("{job_name}.log")))?;
+        let mut rerun_reasons = tex_rerun_reasons(&out_dir.join(format!("{job_name}.log")))?;
+        if rerun_reasons.iter().any(|reason| reason == BIBER_REQUESTED)
+            && uses_shipped_biber_bibliography(&doc_dir, &out_dir, &job_name)?
+        {
+            // Biber has nothing to read, so no further pass can grant this.
+            rerun_reasons.retain(|reason| reason != BIBER_REQUESTED);
+            if !options.quiet && !shipped_bibliography_refused {
+                eprintln!(
+                    "warning: biblatex cannot use the {job_name}.bbl that came with the source; citations stay unresolved without its database"
+                );
+            }
+            shipped_bibliography_refused = true;
+        }
         let needs_rerun = !rerun_reasons.is_empty();
         let standard_rerun_outputs_changed = standard_rerun_outputs_before
             .map(|before| standard_rerun_output_snapshot(&out_dir).map(|after| before != after))
@@ -2160,7 +2339,20 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
             continue;
         }
 
-        let final_outputs_stable = !generated_outputs_changed && !generated_inputs_unread;
+        // LaTeX warns about labels and citations only. A counter total, a TikZ
+        // position or a list entry can change in silence, and this pass has
+        // then typeset the value from before the change.
+        let feedback_changed = stale_feedback_reruns < MAX_STALE_FEEDBACK_RERUNS
+            && tex_runs < options.max_runs
+            && feedback_before
+                .map(|before| before.changed_by_latest_pass(&doc_dir, &out_dir, &job_name))
+                .transpose()?
+                .unwrap_or(false);
+        if feedback_changed {
+            stale_feedback_reruns += 1;
+        }
+        let final_outputs_stable =
+            !generated_outputs_changed && !generated_inputs_unread && !feedback_changed;
         let final_pdf_settled = final_outputs_stable && !needs_rerun;
         let final_pdf_accepted_stale = final_outputs_stable
             && needs_rerun
@@ -2206,6 +2398,9 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
         refresh_bibtex_state_if_available(&doc_dir, &out_dir, &job_name)?;
         refresh_biber_state_if_available(&doc_dir, &out_dir, &job_name)?;
         refresh_index_states_if_available(&doc_dir, &out_dir, &job_name)?;
+    }
+    if let Some(restart) = settled_restart {
+        restart.disarm();
     }
     let final_build_state = write_build_state(
         &state_path,
@@ -2354,9 +2549,11 @@ fn tex_failure_excerpt(log: &str) -> String {
         line.starts_with("! ")
             || line.split(':').collect::<Vec<_>>().windows(2).any(|parts| {
                 let file = parts[0].trim_end();
-                [".tex", ".ltx", ".sty", ".cls", ".aux", ".bbl"]
-                    .iter()
-                    .any(|extension| file.ends_with(extension))
+                [
+                    ".tex", ".ltx", ".sty", ".cls", ".aux", ".bbl", ".toc", ".lof", ".lot", ".out",
+                ]
+                .iter()
+                .any(|extension| file.ends_with(extension))
                     && parts[1].parse::<usize>().is_ok()
             })
     });
@@ -2643,13 +2840,20 @@ fn prepare_preamble_format_for_kind_with_policy(
     let format_path = format_dir.join(format!("{format_name}.fmt"));
     let state_path = format_dir.join(format!("{format_name}.state.toml"));
     let fls_path = format_dir.join(format!("{format_name}.fls"));
+    let report_path = format_dir.join(format!("{format_name}.report"));
+    let today = local_date()?;
 
-    if format_path.exists()
-        && let Some(state) = read_preamble_format_state_if_exists(&state_path)?
+    if let Some(mut state) = read_preamble_format_state_if_exists(&state_path)?
+        && (format_path.exists() || !state.lost.is_empty())
         && state.version == PREAMBLE_FORMAT_STATE_VERSION
         && state.mode_key == mode_key
-        && preamble_format_inputs_are_fresh(&state.inputs)?
+        && state.built_on == today
+        && refresh_preamble_format_inputs(&mut state.inputs)?
     {
+        if !state.lost.is_empty() {
+            explain_preamble_format_refusal(options, &state.lost);
+            return Ok(None);
+        }
         return Ok(Some(PreambleFormatPreparation {
             _ownership: ownership,
             format_name,
@@ -2672,7 +2876,9 @@ fn prepare_preamble_format_for_kind_with_policy(
 
     let _ = fs::remove_file(&format_path);
     let _ = fs::remove_file(&fls_path);
-    ensure_preamble_format_sidecar_inputs(&format_dir, &format_name)?;
+    let _ = fs::remove_file(&report_path);
+    let document_job_name = build_job_name(options, main)?;
+    ensure_preamble_format_sidecar_inputs(&format_dir, &document_job_name)?;
     let generation = BuildGeneration::capture(doc_dir, out_dir, main)?;
     remove_build_state_before_generation(&state_path)?;
     let mut command = tex_engine_command(options.engine);
@@ -2683,6 +2889,8 @@ fn prepare_preamble_format_for_kind_with_policy(
         texinputs_env_with_format_dir(doc_dir, out_dir, &format_dir),
     );
     command.env("TEKAI_ENGINE_FORMAT_ROOT", &format_dir);
+    command.env("TEKAI_ENGINE_FORMAT_REPORT", &report_path);
+    command.env("TEKAI_ENGINE_FORMAT_JOBNAME", &document_job_name);
     if options.shell_escape {
         command.arg("-shell-escape");
     } else {
@@ -2736,9 +2944,15 @@ fn prepare_preamble_format_for_kind_with_policy(
         return Ok(None);
     }
     inputs.extend(generation.lookup_inputs.unwrap());
+    let lost = preamble_format_losses(&report_path);
+    if !lost.is_empty() {
+        let _ = fs::remove_file(&format_path);
+    }
     let state = PreambleFormatState {
         version: PREAMBLE_FORMAT_STATE_VERSION,
         mode_key,
+        built_on: today,
+        lost,
         inputs: inputs.clone(),
     };
     let source = toml::to_string(&state).context("failed to serialize preamble format state")?;
@@ -2748,6 +2962,10 @@ fn prepare_preamble_format_for_kind_with_policy(
             state_path.display()
         )
     })?;
+    if !state.lost.is_empty() {
+        explain_preamble_format_refusal(options, &state.lost);
+        return Ok(None);
+    }
 
     Ok(Some(PreambleFormatPreparation {
         _ownership: ownership,
@@ -2758,6 +2976,41 @@ fn prepare_preamble_format_for_kind_with_policy(
         built: true,
         inputs,
     }))
+}
+
+/// What the engine says a format of this preamble would lose. An engine that
+/// did not say, or stopped halfway, leaves the format unproven and unusable.
+fn preamble_format_losses(report_path: &Path) -> Vec<String> {
+    let report = fs::read(report_path).unwrap_or_default();
+    let report = String::from_utf8_lossy(&report);
+    let mut lost = report.lines().map(str::to_string).collect::<Vec<_>>();
+    if lost.last().map(String::as_str) == Some(tekai_engine::format_state::COMPLETE) {
+        lost.pop();
+        lost.sort();
+        lost.dedup();
+    } else {
+        lost = vec!["state the engine did not report".to_string()];
+    }
+    lost
+}
+
+/// Automatic use simply does without. Someone who asked for a precompiled
+/// preamble should learn why this document does not get one.
+fn explain_preamble_format_refusal(options: &BuildOptions, lost: &[String]) {
+    if options.precompile_preamble && !options.quiet {
+        eprintln!(
+            "note: a precompiled preamble would lose {}; using normal TeX",
+            lost.join(", ")
+        );
+    }
+}
+
+fn local_date() -> Result<String> {
+    let stamp = tekai_engine::runtime::LocalPdfDateFormatter::new()
+        .format(SystemTime::now())
+        .context("failed to read the local date")?;
+    // D:YYYYMMDD followed by the time.
+    Ok(stamp.chars().skip(2).take(8).collect())
 }
 
 fn preamble_format_cache_dir(doc_dir: &Path, main: &Path) -> PathBuf {
@@ -3101,6 +3354,12 @@ fn settled_aux_cache_files(direct: DirectContext<'_>) -> Result<Vec<SettledAuxCa
 fn snapshot_settled_aux_cache_files(
     direct: DirectContext<'_>,
 ) -> Result<Option<SettledAuxCacheSnapshot>> {
+    direct_settled_sidecars(direct)?
+        .map(snapshot_settled_cache_files)
+        .transpose()
+}
+
+fn direct_settled_sidecars(direct: DirectContext<'_>) -> Result<Option<Vec<SettledAuxCacheFile>>> {
     if !direct
         .out_dir
         .join(format!("{}.fls", direct.job_name))
@@ -3110,8 +3369,7 @@ fn snapshot_settled_aux_cache_files(
         // ownership or publish post-PDF sidecars as a pre-PDF snapshot.
         return Ok(None);
     }
-    let files = settled_aux_cache_files(direct)?;
-    snapshot_settled_cache_files(files).map(Some)
+    settled_aux_cache_files(direct).map(Some)
 }
 
 fn snapshot_settled_cache_files(
@@ -3325,18 +3583,20 @@ fn read_preamble_format_state_if_exists(path: &Path) -> Result<Option<PreambleFo
     read_owned_cache_state(path, "preamble format state")
 }
 
-fn preamble_format_inputs_are_fresh(inputs: &[FileFingerprint]) -> Result<bool> {
-    let mut freshness = InputFreshnessCache::default();
-    for (index, input) in inputs.iter().enumerate() {
-        if !input_fingerprint_is_fresh_cached(index, input, &mut freshness)? {
-            return Ok(false);
-        }
-    }
+/// The enclosing build publishes these inputs as its own dependencies. After a
+/// content-identical rewrite (an undone edit, a branch switch) they must carry
+/// the file's present metadata, or the build reports a change that never came.
+fn refresh_preamble_format_inputs(inputs: &mut [FileFingerprint]) -> Result<bool> {
+    let Some(reverified) = fresh_build_state_inputs(inputs, &mut InputFreshnessCache::default())?
+    else {
+        return Ok(false);
+    };
+    warm_inputs::apply_reverified(inputs, &reverified);
     Ok(true)
 }
 
-fn ensure_preamble_format_sidecar_inputs(format_dir: &Path, format_name: &str) -> Result<()> {
-    let mtc0_path = format_dir.join(format!("{format_name}.mtc0"));
+fn ensure_preamble_format_sidecar_inputs(format_dir: &Path, job_name: &str) -> Result<()> {
+    let mtc0_path = format_dir.join(format!("{job_name}.mtc0"));
     if !mtc0_path.exists() {
         fs::File::create(&mtc0_path).with_context(|| {
             format!(
@@ -3359,10 +3619,12 @@ fn nonfinal_output_mode_arg(engine: Engine) -> Option<&'static str> {
     }
 }
 
+/// Pictures become plain boxes. The `demo` option draws them solid black, which
+/// overwhelms a page, so they are drawn in light gray where the engine can.
 fn fast_preview_pretex(doc_dir: &Path) -> String {
     let minted_option = fast_minted_package_option(doc_dir);
     format!(
-        r"\PassOptionsToPackage{{demo}}{{graphicx}}\PassOptionsToPackage{{{minted_option}}}{{minted}}\makeatletter\def\tekai@fastplaceholder{{\begingroup\fbox{{\rule{{2cm}}{{0pt}}\rule{{0pt}}{{1cm}}}}\endgroup}}\AtBeginDocument{{\@ifpackageloaded{{svg}}{{\renewcommand*\includesvg[2][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{pdfpages}}{{\renewcommand*\includepdf[2][]{{\tekai@fastplaceholder}}\renewcommand*\includepdfmerge[2][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{minted}}{{\renewcommand*\inputminted[3][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{animate}}{{\renewcommand*\animategraphics[5][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{standalone}}{{\renewcommand*\includestandalone[2][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{media9}}{{\renewcommand*\includemedia[3][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{attachfile2}}{{\renewcommand*\attachfile[2][]{{\tekai@fastplaceholder}}\renewcommand*\textattachfile[3][]{{\tekai@fastplaceholder}}\renewcommand*\notextattachfile[2][]{{\tekai@fastplaceholder}}\renewcommand*\noattachfile[1][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{attachfile}}{{\renewcommand*\attachfile[2][]{{\tekai@fastplaceholder}}\renewcommand*\textattachfile[3][]{{\tekai@fastplaceholder}}\renewcommand*\notextattachfile[2][]{{\tekai@fastplaceholder}}\renewcommand*\noattachfile[1][]{{\tekai@fastplaceholder}}}}{{}}\@ifundefined{{tikzexternaldisable}}{{}}{{\tikzexternaldisable}}}}\makeatother"
+        r"\PassOptionsToPackage{{demo}}{{graphicx}}\PassOptionsToPackage{{{minted_option}}}{{minted}}\makeatletter\def\tekai@fastplaceholder{{\begingroup\fbox{{\rule{{2cm}}{{0pt}}\rule{{0pt}}{{1cm}}}}\endgroup}}\AtBeginDocument{{\@ifpackageloaded{{graphicx}}{{\ifdefined\pdfcolorstack\let\tekai@demographics\Ginclude@graphics\def\Ginclude@graphics#1{{\pdfcolorstack0 push{{.88 g .88 G}}\tekai@demographics{{#1}}\pdfcolorstack0 pop\relax}}\fi}}{{}}\@ifpackageloaded{{svg}}{{\renewcommand*\includesvg[2][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{pdfpages}}{{\renewcommand*\includepdf[2][]{{\tekai@fastplaceholder}}\renewcommand*\includepdfmerge[2][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{minted}}{{\renewcommand*\inputminted[3][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{animate}}{{\renewcommand*\animategraphics[5][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{standalone}}{{\renewcommand*\includestandalone[2][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{media9}}{{\renewcommand*\includemedia[3][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{attachfile2}}{{\renewcommand*\attachfile[2][]{{\tekai@fastplaceholder}}\renewcommand*\textattachfile[3][]{{\tekai@fastplaceholder}}\renewcommand*\notextattachfile[2][]{{\tekai@fastplaceholder}}\renewcommand*\noattachfile[1][]{{\tekai@fastplaceholder}}}}{{}}\@ifpackageloaded{{attachfile}}{{\renewcommand*\attachfile[2][]{{\tekai@fastplaceholder}}\renewcommand*\textattachfile[3][]{{\tekai@fastplaceholder}}\renewcommand*\notextattachfile[2][]{{\tekai@fastplaceholder}}\renewcommand*\noattachfile[1][]{{\tekai@fastplaceholder}}}}{{}}\@ifundefined{{tikzexternaldisable}}{{}}{{\tikzexternaldisable}}}}\makeatother"
     )
 }
 
@@ -6759,6 +7021,20 @@ fn run_bibtex_job_if_stale(
     }
 
     let signature = bibtex_aux_signature_from_source(&source, job, doc_dir);
+    if let Some(shipped) = shipped_bibliography(doc_dir, out_dir, &job.bbl_path) {
+        let missing = missing_bibtex_databases(&source, doc_dir, out_dir)?;
+        if !missing.is_empty() {
+            let changed = use_shipped_bibliography(
+                &shipped,
+                &job.bbl_path,
+                &job.state_path,
+                &missing,
+                options,
+            )?;
+            write_bibtex_state_from_source(job, &signature, &source, doc_dir, out_dir)?;
+            return Ok(changed);
+        }
+    }
     let session_key = bibtex_session_key(job, &signature);
 
     if job.bbl_path.exists() && aux_session_cache.bibtex_job_is_fresh(&session_key) {
@@ -6777,11 +7053,102 @@ fn run_bibtex_job_if_stale(
         return Ok(false);
     }
 
-    run_bibtex(doc_dir, out_dir, job, options)?;
+    run_bibtex(doc_dir, out_dir, job, options)
+        .inspect_err(|_| discard_failed_bibliography(doc_dir, out_dir, &job.bbl_path))?;
     write_bibtex_state_from_source(job, &signature, &source, doc_dir, out_dir)?;
     save_global_bibtex_cache(doc_dir, out_dir, job, &signature, &source)?;
     aux_session_cache.mark_bibtex_job_fresh(session_key);
     Ok(true)
+}
+
+/// A finished bibliography that came with the source. Authors often publish it
+/// without the database, as arXiv asks them to.
+fn shipped_bibliography(doc_dir: &Path, out_dir: &Path, bbl_path: &Path) -> Option<PathBuf> {
+    let shipped = doc_dir.join(bbl_path.strip_prefix(out_dir).ok()?);
+    shipped.is_file().then_some(shipped)
+}
+
+/// The tool writes its result as it goes. The next build would stop in the part
+/// it got to, before it could run the tool again. A file beside the source may
+/// be the author's and stays.
+fn discard_failed_bibliography(doc_dir: &Path, out_dir: &Path, bbl_path: &Path) {
+    if !same_existing_path(doc_dir, out_dir) {
+        let _ = fs::remove_file(bbl_path);
+    }
+}
+
+/// Let TeX read the shipped file, since the tool could only fail without its
+/// database. Returns whether an older result had to make way for it.
+fn use_shipped_bibliography(
+    shipped: &Path,
+    bbl_path: &Path,
+    state_path: &Path,
+    missing: &[String],
+    options: &BuildOptions,
+) -> Result<bool> {
+    if !options.quiet && !state_path.exists() {
+        eprintln!(
+            "note: {} not found; using the bibliography in {}",
+            missing.join(", "),
+            shipped.display()
+        );
+    }
+    // TeX looks in the output directory first.
+    let hidden = bbl_path.exists() && !same_existing_path(shipped, bbl_path);
+    if hidden {
+        fs::remove_file(bbl_path)
+            .with_context(|| format!("failed to remove {}", bbl_path.display()))?;
+    }
+    Ok(hidden)
+}
+
+fn bibtex_database_names(aux_source: &str) -> impl Iterator<Item = &str> {
+    aux_source
+        .lines()
+        .filter_map(|line| braced_payload(line, r"\bibdata"))
+        .flat_map(|names| names.split(','))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+fn missing_bibtex_databases(
+    aux_source: &str,
+    doc_dir: &Path,
+    out_dir: &Path,
+) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for name in bibtex_database_names(aux_source) {
+        if resolve_bibtex_database_input(doc_dir, out_dir, name)?.is_none() {
+            missing.push(bibtex_database_file_name(name));
+        }
+    }
+    Ok(missing)
+}
+
+fn uses_shipped_biber_bibliography(doc_dir: &Path, out_dir: &Path, job_name: &str) -> Result<bool> {
+    let bbl_path = out_dir.join(format!("{job_name}.bbl"));
+    if shipped_bibliography(doc_dir, out_dir, &bbl_path).is_none() {
+        return Ok(false);
+    }
+    let Some(bcf_path) = biber_control_file_from_latest_run(doc_dir, out_dir, job_name)? else {
+        return Ok(false);
+    };
+    let bcf_source = fs::read_to_string(&bcf_path)
+        .with_context(|| format!("failed to read biber control file {}", bcf_path.display()))?;
+    Ok(!missing_biber_databases(&bcf_source, doc_dir)?.is_empty())
+}
+
+fn missing_biber_databases(bcf_source: &str, doc_dir: &Path) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for datasource in biber_datasource_specs(bcf_source) {
+        if !datasource.glob
+            && !datasource.name.contains("://")
+            && resolve_biber_datasource_paths(doc_dir, &datasource)?.is_empty()
+        {
+            missing.push(datasource.name);
+        }
+    }
+    Ok(missing)
 }
 
 fn bibtex_session_key(job: &BibtexJob, signature: &str) -> BibtexSessionKey {
@@ -7259,11 +7626,22 @@ fn run_biber_if_stale(
     let bbl_path = out_dir.join(format!("{job_name}.bbl"));
     let state_path = out_dir.join(format!(".tekai-{job_name}.biberstate.toml"));
 
+    if let Some(shipped) = shipped_bibliography(doc_dir, out_dir, &bbl_path) {
+        let missing = missing_biber_databases(&fs::read_to_string(&bcf_path)?, doc_dir)?;
+        if !missing.is_empty() {
+            let changed =
+                use_shipped_bibliography(&shipped, &bbl_path, &state_path, &missing, options)?;
+            write_biber_state(&state_path, &signature, &bbl_path, &bcf_path, doc_dir)?;
+            return Ok(usize::from(changed));
+        }
+    }
+
     if !options.force && bibtex_cache_is_fresh(&state_path, &signature, &bbl_path)? {
         return Ok(0);
     }
 
-    run_biber(doc_dir, out_dir, job_name, options)?;
+    run_biber(doc_dir, out_dir, job_name, options)
+        .inspect_err(|_| discard_failed_bibliography(doc_dir, out_dir, &bbl_path))?;
     write_biber_state(&state_path, &signature, &bbl_path, &bcf_path, doc_dir)?;
     Ok(1)
 }
@@ -11150,23 +11528,21 @@ fn bibtex_inputs_from_aux(
     let mut inputs = Vec::new();
     let mut aliases = HashSet::new();
     let citation_keys = bibtex_citation_keys(source);
-    for line in source.lines() {
-        if let Some(names) = braced_payload(line, r"\bibdata") {
-            for name in names
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                if let Some(path) = resolve_bibtex_database_input(doc_dir, out_dir, name)? {
-                    append_input_alias_dependencies(&mut inputs, &path, &mut aliases)?;
-                    if let Some(fingerprint) =
-                        fingerprint_bibtex_database_reusing(&path, Some(previous), &citation_keys)?
-                    {
-                        inputs.push(fingerprint);
-                    }
-                }
-            }
+    for name in bibtex_database_names(source) {
+        let Some(path) = resolve_bibtex_database_input(doc_dir, out_dir, name)? else {
+            // The result stands in for this file only until it exists.
+            let expected = doc_dir.join(bibtex_database_file_name(name));
+            inputs.push(lookup_absence_fingerprint(&expected, true));
+            continue;
+        };
+        append_input_alias_dependencies(&mut inputs, &path, &mut aliases)?;
+        if let Some(fingerprint) =
+            fingerprint_bibtex_database_reusing(&path, Some(previous), &citation_keys)?
+        {
+            inputs.push(fingerprint);
         }
+    }
+    for line in source.lines() {
         if let Some(name) = braced_payload(line, r"\bibstyle") {
             let name = name.trim();
             if !name.is_empty()
@@ -11432,16 +11808,20 @@ fn ascii_bytes_contains_case_insensitive(bytes: &[u8], needle: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
+fn bibtex_database_file_name(name: &str) -> String {
+    if Path::new(name).extension().is_some() {
+        name.to_string()
+    } else {
+        format!("{name}.bib")
+    }
+}
+
 fn resolve_bibtex_database_input(
     doc_dir: &Path,
     out_dir: &Path,
     name: &str,
 ) -> Result<Option<PathBuf>> {
-    let candidate = if Path::new(name).extension().is_some() {
-        name.to_string()
-    } else {
-        format!("{name}.bib")
-    };
+    let candidate = bibtex_database_file_name(name);
     let out_candidate = out_dir.join(&candidate);
     if out_candidate.exists() {
         return Ok(Some(out_candidate));
@@ -11466,6 +11846,10 @@ fn biber_inputs_from_bcf(
             continue;
         }
         let paths = resolve_biber_datasource_paths(doc_dir, &datasource)?;
+        if paths.is_empty() && !datasource.glob {
+            let expected = doc_dir.join(&datasource.name);
+            inputs.push(lookup_absence_fingerprint(&expected, true));
+        }
         if datasource.glob {
             inputs.push(fingerprint_biber_glob_matches(
                 doc_dir,
@@ -11848,6 +12232,10 @@ fn resolve_kpathsea_input(doc_dir: &Path, name: &str, extension: &str) -> Result
     Ok(resolved)
 }
 
+/// biblatex's request for a new bibliography, which ends in "rerun LaTeX
+/// afterwards". Its plain "rerun LaTeX" asks only for another pass.
+const BIBER_REQUESTED: &str = "biber-requested";
+
 fn tex_rerun_reasons(log_path: &Path) -> Result<Vec<String>> {
     let bytes = fs::read(log_path)
         .with_context(|| format!("failed to read TeX log {}", log_path.display()))?;
@@ -11870,6 +12258,9 @@ fn line_requests_tex_rerun(line: &str) -> bool {
 }
 
 fn line_tex_rerun_reason(line: &str) -> Option<&'static str> {
+    if line.starts_with("(biblatex)") && line.contains("and rerun LaTeX afterwards") {
+        return Some(BIBER_REQUESTED);
+    }
     if line.contains("Rerun to get") || line.contains("rerun to get") {
         return Some("rerun-to-get-cross-references");
     }
@@ -12077,13 +12468,45 @@ fn build_state_inputs_are_fresh(
     state: &BuildState,
     build_state_input_freshness: &mut InputFreshnessCache,
 ) -> Result<bool> {
+    Ok(fresh_build_state_inputs(&state.inputs, build_state_input_freshness)?.is_some())
+}
+
+/// `Some` when every input is fresh, with any metadata that needed its content
+/// verified. `None` leaves ordered observations for auxiliary preflight.
+fn fresh_build_state_inputs(
+    inputs: &[FileFingerprint],
+    build_state_input_freshness: &mut InputFreshnessCache,
+) -> Result<Option<warm_inputs::Reverified>> {
     let _profile = diagnostic_profile::span(Phase::InputFreshness);
-    for (index, input) in state.inputs.iter().enumerate() {
+    if let Some(reverified) = warm_inputs::all_fresh(inputs) {
+        build_state_input_freshness.remember_all_fresh(inputs.len());
+        return Ok(Some(reverified));
+    }
+    for (index, input) in inputs.iter().enumerate() {
         if !input_fingerprint_is_fresh_cached(index, input, build_state_input_freshness)? {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(Vec::new()))
+}
+
+/// Without this, one branch switch or `touch` makes every later warm build
+/// hash the same unchanged figures again. The PDF and its inputs are already
+/// proven current, so failing to save the shortcut is not a build error.
+fn refresh_build_state_metadata(
+    state_path: &Path,
+    state: &BuildState,
+    reverified: warm_inputs::Reverified,
+) {
+    let reverified = warm_inputs::settled(reverified);
+    if reverified.is_empty() {
+        return;
+    }
+    let mut state = state.clone();
+    warm_inputs::apply_reverified(&mut state.inputs, &reverified);
+    if let Ok(source) = serde_json::to_vec(&state) {
+        let _ = write_state_atomically(state_path, &source);
+    }
 }
 
 fn can_preflight_aux_tools(
@@ -12286,9 +12709,21 @@ fn publish_generation_state(
                 .is_some_and(|metadata| metadata.identity.is_some())
     });
     if let Some(path) = generation.validation_failure(checked_inputs)? {
-        bail!(
-            "inputs or search directories changed during compilation at {path}. The PDF may be outdated, rerun the build"
-        );
+        if can_publish {
+            // Every pass completed, so the sidecars are as settled as the
+            // document that produced them. Keep that for the rebuild without
+            // letting this result count as current.
+            let state = unfinished_build_state(BuildState {
+                version: BUILD_STATE_VERSION,
+                mode_key: mode_key.to_string(),
+                pdf_path: pdf_path.display().to_string(),
+                inputs,
+            });
+            if let Ok(source) = serde_json::to_vec(&state) {
+                let _ = write_state_atomically(state_path, &source);
+            }
+        }
+        return Err(InputsChanged { path }.into());
     }
     if !can_publish {
         // Incomplete lookup or generated-read coverage never becomes a hit.
@@ -13010,6 +13445,143 @@ fn generated_output_fingerprint(path: &Path) -> Result<Option<GeneratedOutputFin
     }))
 }
 
+/// Remove the references of an earlier run when TeX stops while reading them.
+///
+/// They were cut short if that run was killed, and they still name a macro after
+/// the author has renamed it in a heading. TeX rewrites them only later in the
+/// pass, so every build would end here with an error that no source contains.
+/// Returns whether anything was removed and another attempt makes sense.
+fn discard_unreadable_leftovers(out_dir: &Path, job_name: &str) -> Result<bool> {
+    let Ok(log) = fs::read(out_dir.join(format!("{job_name}.log"))) else {
+        return Ok(false);
+    };
+    // TeX breaks its log lines at a fixed width, also within a path.
+    let log = String::from_utf8_lossy(&log).replace(['\r', '\n'], "");
+    let mut leftovers = Vec::new();
+    collect_standard_rerun_output_paths(out_dir, &mut leftovers)?;
+    // Only TeX writes aux files and those named after the job. Anything else
+    // with such an extension may be the author's.
+    let named_after_the_job = |path: &Path| {
+        path.parent() == Some(out_dir) && path.file_stem().and_then(OsStr::to_str) == Some(job_name)
+    };
+    leftovers.retain(|path| path_extension_is_any(path, &["aux"]) || named_after_the_job(path));
+    let stopped_in = |path: &PathBuf| {
+        log.split(&format!("{}:", path.display()))
+            .skip(1)
+            .any(|rest| {
+                rest.split_once(": ").is_some_and(|(line, _)| {
+                    !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            })
+    };
+    if !leftovers.iter().any(stopped_in) {
+        return Ok(false);
+    }
+    // The other files of this job come from the same run. Those of included
+    // chapters are read only through its aux file, and other jobs keep theirs.
+    leftovers.retain(|path| named_after_the_job(path) || stopped_in(path));
+    for path in leftovers {
+        fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))?;
+    }
+    Ok(true)
+}
+
+/// Passes added only because a file fed back into TeX changed without a warning.
+/// Some documents write something new every time and would never stand still.
+const MAX_STALE_FEEDBACK_RERUNS: usize = 3;
+
+/// The files TeX reads at the start of a pass and rewrites by its end. When one
+/// changes in between, the pages came from the old contents.
+struct PassFeedback {
+    before: HashMap<String, GeneratedOutputFingerprint>,
+}
+
+impl PassFeedback {
+    fn capture(
+        standard: &[GeneratedOutputFingerprint],
+        doc_dir: &Path,
+        out_dir: &Path,
+        job_name: &str,
+    ) -> Result<Self> {
+        let previous = Self::written_by_latest_pass(doc_dir, out_dir, job_name)?;
+        Ok(Self {
+            before: standard
+                .iter()
+                .cloned()
+                .chain(previous)
+                .map(|file| (file.path.clone(), file))
+                .collect(),
+        })
+    }
+
+    fn written_by_latest_pass(
+        doc_dir: &Path,
+        out_dir: &Path,
+        job_name: &str,
+    ) -> Result<Vec<GeneratedOutputFingerprint>> {
+        let fls_path = out_dir.join(format!("{job_name}.fls"));
+        if !fls_path.exists() {
+            return Ok(Vec::new());
+        }
+        output_file_snapshot(
+            recorded_outputs(&fls_path, doc_dir)?
+                .into_iter()
+                .filter(|path| feeds_next_pass(path)),
+        )
+    }
+
+    fn changed_by_latest_pass(
+        &self,
+        doc_dir: &Path,
+        out_dir: &Path,
+        job_name: &str,
+    ) -> Result<bool> {
+        let written = Self::written_by_latest_pass(doc_dir, out_dir, job_name)?;
+        if written
+            .iter()
+            .all(|file| self.before.get(&file.path) == Some(file))
+        {
+            return Ok(false);
+        }
+        let fls_path = out_dir.join(format!("{job_name}.fls"));
+        let read = recorded_input_paths(&fls_path, doc_dir)?
+            .into_iter()
+            .map(|path| canonical_or_original(&path))
+            .collect::<HashSet<_>>();
+        for file in &written {
+            let changed = match self.before.get(&file.path) {
+                Some(before) => {
+                    before != file && read.contains(&canonical_or_original(Path::new(&file.path)))
+                }
+                None => !is_empty_aux(Path::new(&file.path))?,
+            };
+            if changed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn feeds_next_pass(path: &Path) -> bool {
+    is_standard_rerun_output(path)
+        || path_extension_is_any(path, &["lol", "maf", "mtc", "mtc0"])
+        || is_convergence_output(path)
+}
+
+/// The aux file of a document with nothing to refer to. Creating it is no
+/// reason for a second pass.
+fn is_empty_aux(path: &Path) -> Result<bool> {
+    if !path_extension_is_any(path, &["aux"]) {
+        return Ok(false);
+    }
+    let source = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    Ok(String::from_utf8_lossy(&source).lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line == r"\relax" || line.starts_with(r"\gdef \@abspage@last{")
+    }))
+}
+
 fn generated_output_snapshot(
     out_dir: &Path,
     doc_dir: &Path,
@@ -13352,18 +13924,7 @@ fn input_fingerprint_is_fresh(input: &FileFingerprint) -> Result<bool> {
     ] {
         if let Some(path) = input.path.strip_prefix(prefix) {
             diagnostic_profile::count(Counter::VirtualFreshnessChecks, 1);
-            return Ok(match fs::metadata(path) {
-                Ok(metadata) => {
-                    if file {
-                        !metadata.is_file()
-                    } else {
-                        !metadata.is_dir()
-                    }
-                }
-                Err(error) => {
-                    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-                }
-            });
+            return Ok(lookup_path_is_absent(Path::new(path), file));
         }
     }
     if let Some(path) = input.path.strip_prefix(INPUT_ALIAS_PATH_PREFIX) {
@@ -13491,6 +14052,21 @@ fn input_fingerprint_is_fresh(input: &FileFingerprint) -> Result<bool> {
     Ok(file_content_hash_hex(path)? == input.hash)
 }
 
+fn lookup_path_is_absent(path: &Path, file: bool) -> bool {
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            if file {
+                !metadata.is_file()
+            } else {
+                !metadata.is_dir()
+            }
+        }
+        Err(error) => {
+            matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+        }
+    }
+}
+
 fn is_virtual_fingerprint_path(path: &str) -> bool {
     path.starts_with(BIBER_GLOB_FINGERPRINT_PATH_PREFIX)
         || path.starts_with(BIBER_CONFIG_FINGERPRINT_PATH_PREFIX)
@@ -13529,6 +14105,14 @@ impl InputFreshnessCache {
         } else {
             self.tail.push(fresh);
         }
+    }
+
+    /// A batch proved the complete sequence without per-input observations.
+    fn remember_all_fresh(&mut self, count: usize) {
+        diagnostic_profile::count(Counter::FreshnessRequests, count as u64);
+        diagnostic_profile::count(Counter::FreshnessMemoMisses, count as u64);
+        self.fresh_prefix = count;
+        self.tail.clear();
     }
 
     fn check_with(&mut self, index: usize, check: impl FnOnce() -> Result<bool>) -> Result<bool> {
@@ -14482,6 +15066,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(generation.validate(std::slice::from_ref(&source)).unwrap());
+            // Linux file times advance in steps of a few milliseconds.
+            thread::sleep(Duration::from_millis(20));
             fs::write(&user_input, "edited source").unwrap();
             assert!(!generation.validate(&[source]).unwrap());
             let error = write_build_state(
@@ -15599,6 +16185,9 @@ mod tests {
             } else {
                 path.clone()
             };
+            // Linux stamps changes from a coarse clock that may trail the one
+            // just captured. A real edit is never this close to the start.
+            thread::sleep(Duration::from_millis(20));
             fs::write(&destination, "NEW-CONTENT").unwrap();
             File::open(&destination)
                 .unwrap()
@@ -15621,10 +16210,28 @@ mod tests {
                 &generation,
             )
             .unwrap_err();
+            assert!(error.is::<InputsChanged>());
             assert!(error.to_string().contains("changed during compilation"));
-            assert!(!state_path.exists());
+            // What remains may shorten the next build but never replace it,
+            // even though every recorded file now matches the disk.
+            let unfinished = read_build_state_if_exists(&state_path).unwrap().unwrap();
+            assert!(all_but_sentinel_are_fresh(&unfinished));
+            assert!(
+                !build_state_inputs_are_fresh(&unfinished, &mut InputFreshnessCache::default())
+                    .unwrap()
+            );
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn all_but_sentinel_are_fresh(state: &BuildState) -> bool {
+        let stale = state
+            .inputs
+            .iter()
+            .filter(|input| !input_fingerprint_is_fresh(input).unwrap())
+            .collect::<Vec<_>>();
+        stale == [&lookup_absence_fingerprint(Path::new("/"), false)]
     }
 
     #[test]
@@ -17721,6 +18328,33 @@ mod tests {
     }
 
     #[test]
+    fn a_shipped_biblatex_bibliography_ends_the_wait_for_biber() {
+        let root = unique_temp_dir("tekai-shipped-biblatex");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            out_dir.join("main.bcf"),
+            "<bcf:datasource type=\"file\" datatype=\"bibtex\">refs.bib</bcf:datasource>\n",
+        )
+        .unwrap();
+        let shipped = || uses_shipped_biber_bibliography(&root, &out_dir, "main").unwrap();
+        assert!(!shipped());
+        fs::write(root.join("main.bbl"), "% shipped\n").unwrap();
+        assert!(shipped());
+        // A leftover from Biber must not hide the shipped file from TeX.
+        fs::write(out_dir.join("main.bbl"), "% older\n").unwrap();
+        let options = BuildOptions::for_main(root.join("main.tex"));
+        assert_eq!(
+            run_biber_if_stale(&root, &out_dir, "main", &options).unwrap(),
+            1
+        );
+        assert!(!out_dir.join("main.bbl").exists());
+        fs::write(root.join("refs.bib"), "@book{a,title={A}}\n").unwrap();
+        assert!(!shipped());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn rerun_detector_handles_common_package_spellings() {
         for (line, reason) in [
             (
@@ -17734,6 +18368,10 @@ mod tests {
             (
                 "Package biblatex Warning: Please rerun LaTeX.",
                 "rerun-latex",
+            ),
+            (
+                "(biblatex)                and rerun LaTeX afterwards.",
+                BIBER_REQUESTED,
             ),
             (
                 "Package rerunfilecheck Warning: File `main.out' has changed.",

@@ -1,8 +1,8 @@
 {
   "name": "tekai",
   "displayName": "Tekai",
-  "description": "Fast LaTeX linting, builds, and live PDF previews powered by Tekai.",
-  "version": "0.3.4",
+  "description": "Write LaTeX, save, and see the exact PDF beside it. Live builds, formatting, and diagnostics powered by Tekai.",
+  "version": "0.4.0",
   "publisher": "tekai",
   "license": "MIT",
   "repository": {
@@ -15,6 +15,7 @@
   },
   "categories": [
     "Linters",
+    "Formatters",
     "Programming Languages",
     "Visualization"
   ],
@@ -22,8 +23,10 @@
     "latex",
     "tex",
     "lint",
+    "format",
     "pdf",
-    "preview"
+    "preview",
+    "live"
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
@@ -80,6 +83,40 @@
     ],
     "commands": [
       {
+        "command": "tekai.toggleWatch",
+        "title": "Toggle Live",
+        "category": "Tekai"
+      },
+      {
+        "command": "tekai.watch",
+        "title": "Start Live (Update PDF on Save)",
+        "category": "Tekai",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "tekai.stop",
+        "title": "Stop Live",
+        "category": "Tekai",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "tekai.menu",
+        "title": "Show Actions",
+        "category": "Tekai"
+      },
+      {
+        "command": "tekai.forwardSync",
+        "title": "Show Cursor in PDF",
+        "category": "Tekai",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "tekai.build",
+        "title": "Build PDF",
+        "category": "Tekai",
+        "icon": "$(tools)"
+      },
+      {
         "command": "tekai.check",
         "title": "Check, Build, and Open PDF",
         "category": "Tekai"
@@ -90,19 +127,18 @@
         "category": "Tekai"
       },
       {
-        "command": "tekai.forwardSync",
-        "title": "SyncTeX: Show Cursor in PDF",
-        "category": "Tekai",
-        "icon": "$(go-to-file)"
-      },
-      {
-        "command": "tekai.toggleWatch",
-        "title": "Toggle Live Preview",
+        "command": "tekai.goToError",
+        "title": "Go to Build Error",
         "category": "Tekai"
       },
       {
-        "command": "tekai.health",
-        "title": "Check Installation",
+        "command": "tekai.format",
+        "title": "Format File",
+        "category": "Tekai"
+      },
+      {
+        "command": "tekai.toggleFormatOnSave",
+        "title": "Toggle Format on Save",
         "category": "Tekai"
       },
       {
@@ -117,72 +153,110 @@
         "category": "Tekai"
       },
       {
-        "command": "tekai.build",
-        "title": "Build PDF",
-        "category": "Tekai",
-        "icon": "$(tools)"
+        "command": "tekai.selectMain",
+        "title": "Choose Main Document",
+        "category": "Tekai"
+      },
+      {
+        "command": "tekai.openPdf",
+        "title": "Open PDF",
+        "category": "Tekai"
       },
       {
         "command": "tekai.preview",
         "title": "Build and Open Fast Preview",
-        "category": "Tekai",
-        "icon": "$(open-preview)"
-      },
-      {
-        "command": "tekai.watch",
-        "title": "Start Live Preview",
-        "category": "Tekai",
-        "icon": "$(eye)"
-      },
-      {
-        "command": "tekai.stop",
-        "title": "Stop Live Preview",
-        "category": "Tekai",
-        "icon": "$(debug-stop)"
-      },
-      {
-        "command": "tekai.openPdf",
-        "title": "Open Last PDF",
         "category": "Tekai"
       },
       {
         "command": "tekai.showOutput",
         "title": "Show Output",
         "category": "Tekai"
+      },
+      {
+        "command": "tekai.health",
+        "title": "Check Installation",
+        "category": "Tekai"
       }
     ],
     "menus": {
       "editor/title": [
         {
+          "command": "tekai.watch",
+          "when": "resourceExtname =~ /^\\.(tex|ltx)$/i && !tekai.live",
+          "group": "navigation@10"
+        },
+        {
           "command": "tekai.forwardSync",
-          "when": "resourceExtname == .tex || resourceExtname == .ltx",
+          "when": "resourceExtname =~ /^\\.(tex|ltx)$/i && tekai.hasPdf",
+          "group": "navigation@11"
+        },
+        {
+          "command": "tekai.stop",
+          "when": "resourceExtname =~ /^\\.(tex|ltx)$/i && tekai.live",
           "group": "navigation@12"
         },
         {
           "command": "tekai.build",
-          "when": "resourceExtname == .tex || resourceExtname == .ltx",
-          "group": "navigation@10"
+          "when": "resourceExtname =~ /^\\.(tex|ltx)$/i",
+          "group": "1_tekai@1"
         },
         {
+          "command": "tekai.check",
+          "when": "resourceExtname =~ /^\\.(tex|ltx)$/i",
+          "group": "1_tekai@2"
+        }
+      ],
+      "commandPalette": [
+        {
           "command": "tekai.watch",
-          "when": "resourceExtname == .tex || resourceExtname == .ltx",
-          "group": "navigation@11"
+          "when": "!tekai.live"
+        },
+        {
+          "command": "tekai.stop",
+          "when": "tekai.live"
         }
       ]
     },
     "configuration": {
       "title": "Tekai",
       "properties": {
+        "tekai.format.onSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Apply Tekai's safe fixes when you save a TeX file: indentation and math delimiters, using the rules in tekai.toml. Timed auto save never reformats.",
+          "scope": "resource"
+        },
+        "tekai.live.mode": {
+          "type": "string",
+          "enum": [
+            "exact",
+            "fast"
+          ],
+          "default": "exact",
+          "enumDescriptions": [
+            "Each save rebuilds the complete, final PDF.",
+            "Each save shows only the edited paragraphs first, with placeholder graphics. The complete PDF follows when you pause."
+          ],
+          "description": "What Live builds when you save.",
+          "scope": "resource"
+        },
         "tekai.workingDirectory": {
           "type": "string",
-          "enum": ["workspace", "document"],
+          "enum": [
+            "workspace",
+            "document"
+          ],
           "default": "workspace",
           "description": "Run builds from the workspace folder or the root TeX document's directory. Relative output paths in tekai.toml are resolved from this directory.",
           "scope": "resource"
         },
         "tekai.languageFeatures": {
           "type": "string",
-          "enum": ["auto", "native", "off"],
+          "enum": [
+            "auto",
+            "native",
+            "off"
+          ],
           "default": "auto",
           "enumDescriptions": [
             "Use Tekai's editing features unless LaTeX Workshop is enabled.",
@@ -268,7 +342,7 @@
         "tekai.build.onSave": {
           "type": "boolean",
           "default": false,
-          "description": "Build the root document after saving a TeX file.",
+          "description": "Build once after each save while Live is off. Live is usually the better choice: it also follows figures and bibliographies that change outside the editor.",
           "scope": "resource"
         },
         "tekai.build.extraArgs": {
@@ -277,7 +351,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Additional arguments appended to Tekai build commands.",
+          "description": "Additional arguments for builds, checks, and exact Live mode.",
           "scope": "resource"
         },
         "tekai.preview.viewer": {
@@ -293,7 +367,7 @@
         "tekai.preview.openAfterBuild": {
           "type": "boolean",
           "default": true,
-          "description": "Open the PDF after a preview build or when live preview first succeeds.",
+          "description": "Open the PDF after a fast preview or when Live starts.",
           "scope": "resource"
         },
         "tekai.preview.finalAfterIdleMs": {
@@ -303,7 +377,7 @@
           ],
           "default": 1500,
           "minimum": 0,
-          "description": "Also make an exact build after this many idle milliseconds during live preview; use null to disable.",
+          "description": "In fast Live mode, build the complete PDF after this many idle milliseconds. Use null to never build it.",
           "scope": "resource"
         },
         "tekai.preview.extraArgs": {
@@ -312,7 +386,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Additional arguments appended to Tekai preview and watch commands.",
+          "description": "Additional arguments for fast previews and fast Live mode.",
           "scope": "resource"
         }
       }

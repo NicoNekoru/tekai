@@ -7469,6 +7469,7 @@ pub unsafe fn storefmtfile() {
         (*__tekai_state_generated_pdftexextra).history = 3 as ::core::ffi::c_uchar;
         jumpout();
     }
+    crate::format_state::report_before_dump();
     (*__tekai_state_generated_pdftexextra).selector = 21 as ::core::ffi::c_uchar;
     zprint(1730 as ::core::ffi::c_int);
     zprint((*__tekai_state_generated_pdftexextra).jobname);

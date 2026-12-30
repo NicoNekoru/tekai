@@ -3,6 +3,16 @@ import * as vscode from "vscode";
 import { parseMagicRoot } from "./protocol";
 import { stripComments } from "./tex";
 
+const ROOTS_KEY = "tekai.roots";
+let chosenRoots: vscode.Memento | undefined;
+
+/** Answers to "which paper?" are kept, so the question is asked once. */
+export function rememberChosenRoots(memento: vscode.Memento): void { chosenRoots = memento; }
+
+function chosenRoot(folder: vscode.WorkspaceFolder | undefined): string | undefined {
+  return folder && chosenRoots?.get<Record<string, string>>(ROOTS_KEY, {})[folder.uri.fsPath];
+}
+
 function workspaceFolderFor(uri: vscode.Uri): vscode.WorkspaceFolder | undefined {
   return vscode.workspace.getWorkspaceFolder(uri);
 }
@@ -93,13 +103,18 @@ export async function resolveMainDocument(
     if (directory === boundary || path.dirname(directory) === directory) { break; }
   }
   const candidates = await discoverCandidates(document);
-  const preferred = preferCandidate(candidates, document);
+  const remembered = chosenRoot(workspaceFolderFor(document.uri));
+  const preferred = candidates.find((uri) => uri.fsPath === remembered) ?? preferCandidate(candidates, document);
   if (preferred) {
     return preferred;
   }
   if (!interactive || candidates.length === 0) {
     return undefined;
   }
+  return pickMainDocument(candidates, document);
+}
+
+async function pickMainDocument(candidates: vscode.Uri[], document: vscode.TextDocument): Promise<vscode.Uri | undefined> {
   const folder = workspaceFolderFor(document.uri);
   const selected = await vscode.window.showQuickPick(
     candidates.map((uri) => ({
@@ -107,9 +122,24 @@ export async function resolveMainDocument(
       description: uri.fsPath,
       uri,
     })),
-    { placeHolder: "Select the root TeX document" },
+    { placeHolder: "Which document should Tekai build?" },
   );
+  if (selected && folder && chosenRoots) {
+    await chosenRoots.update(ROOTS_KEY, { ...chosenRoots.get<Record<string, string>>(ROOTS_KEY, {}), [folder.uri.fsPath]: selected.uri.fsPath });
+  }
   return selected?.uri;
+}
+
+/** Explicitly choose again, for a workspace with several papers. */
+export async function chooseMainDocument(document: vscode.TextDocument | undefined): Promise<vscode.Uri | undefined> {
+  if (!document) { throw new Error("Open a TeX file first"); }
+  const explicit = configuredMain(document) ?? magicMain(document);
+  if (explicit) {
+    throw new Error(`This file already names its main document: ${vscode.workspace.asRelativePath(explicit)}. Change tekai.mainFile or its % !TEX root comment.`);
+  }
+  const candidates = await discoverCandidates(document);
+  if (!candidates.length) { throw new Error("No document with \\documentclass and \\begin{document} was found in this workspace."); }
+  return pickMainDocument(candidates, document);
 }
 
 export function commandCwd(main: vscode.Uri): string {

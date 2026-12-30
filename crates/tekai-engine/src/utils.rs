@@ -470,12 +470,26 @@ pub unsafe fn removepdffile() {
         {
             let name = makecstring((*__tekai_state_generated_pdftexextra).outputfilename);
             xfclose((*__tekai_state_generated_pdftexextra).pdffile, name);
-            use std::os::unix::ffi::OsStrExt;
-            let path =
-                std::path::Path::new(std::ffi::OsStr::from_bytes(CStr::from_ptr(name).to_bytes()));
-            if let Ok(path) = crate::working_directory::resolve(path) {
+            if let Ok(path) = crate::openclose::pdf_output_location(CStr::from_ptr(name)) {
                 let _ = std::fs::remove_file(path);
             }
+        }
+    }
+}
+
+/// The complete document is closed. Make it the one readers see.
+pub unsafe fn publishpdffile() {
+    let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
+        unsafe { crate::generated::pdftexextra::state() };
+
+    unsafe {
+        let name = makecstring((*__tekai_state_generated_pdftexextra).outputfilename);
+        if let Err(error) = crate::openclose::publish_pdf_output(CStr::from_ptr(name)) {
+            eprintln!(
+                "tekai: cannot replace {}: {error}",
+                CStr::from_ptr(name).to_string_lossy()
+            );
+            exit(EXIT_FAILURE);
         }
     }
 }
@@ -1479,6 +1493,7 @@ pub unsafe fn newcolorstack(s: Integer, literal_mode: Integer, page_start: Boole
         if stacks.len() == MAX_COLORSTACKS {
             return -1;
         }
+        crate::format_state::note(r"\pdfcolorstackinit");
         let initial = tex_string_bytes(s);
         let num = stacks.len();
         stacks.push(ColorStack {

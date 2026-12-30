@@ -455,7 +455,12 @@ fn edits_during_compilation_never_publish_a_fresh_cache_state() {
             error.to_string().contains("changed during compilation"),
             "{error:#}"
         );
-        assert!(!out_dir.join(".tekai-main.state.json").exists());
+        // The unfinished state may only shorten convergence, never be a hit.
+        let state = fs::read_to_string(out_dir.join(".tekai-main.state.json")).unwrap();
+        assert!(
+            state.contains("tekai-lookup-absent-directory:/\""),
+            "{state}"
+        );
         let next = build(&options).unwrap();
         assert!(!next.skipped);
         assert!(next.tex_runs > 0);
@@ -463,6 +468,148 @@ fn edits_during_compilation_never_publish_a_fresh_cache_state() {
         assert_pdf_text_when_available(&out_dir.join("main.pdf"), "NEW-CONTENT", "OLD-CONTENT");
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn warm_builds_adopt_metadata_after_content_identical_rewrites() {
+    let _test_guard = super::lock();
+    let _environment = bundled_environment();
+    let root = unique_temp_dir("tekai-cache-rewritten-metadata");
+    let out_dir = root.join("out");
+    let main = root.join("main.tex");
+    let state = out_dir.join(".tekai-main.state.json");
+    fs::write(&main, AUX_DOC).unwrap();
+    let options = options(&main, &out_dir);
+    build(&options).unwrap();
+    let recorded = fs::read(&state).unwrap();
+
+    // A branch switch replaces the file with the same bytes.
+    fs::write(root.join("copy"), AUX_DOC).unwrap();
+    fs::rename(root.join("copy"), &main).unwrap();
+    assert!(build(&options).unwrap().skipped);
+    assert_eq!(fs::read(&state).unwrap(), recorded, "too recent to adopt");
+    std::thread::sleep(std::time::Duration::from_millis(2_200));
+    assert!(build(&options).unwrap().skipped);
+    let adopted = fs::read(&state).unwrap();
+    assert_ne!(adopted, recorded);
+    assert!(build(&options).unwrap().skipped);
+    assert_eq!(fs::read(&state).unwrap(), adopted, "nothing left to verify");
+
+    fs::write(&main, AUX_DOC.replace("Intro", "Outro")).unwrap();
+    assert!(!build(&options).unwrap().skipped);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_corrected_error_rebuilds_in_one_pass() {
+    let _test_guard = super::lock();
+    let _environment = bundled_environment();
+    let root = unique_temp_dir("tekai-cache-corrected-error");
+    let out_dir = root.join("out");
+    let main = root.join("main.tex");
+    fs::write(&main, AUX_DOC).unwrap();
+    let options = options(&main, &out_dir);
+    build(&options).unwrap();
+    let settled = fs::read(out_dir.join("main.aux")).unwrap();
+
+    // The error comes after the title page has replaced the sidecars.
+    let broken = AUX_DOC.replace("See Section", r"\UndefinedTekaiCommand See Section");
+    for _ in 0..2 {
+        fs::write(&main, &broken).unwrap();
+        build(&options).expect_err("undefined commands stop the build");
+        assert_eq!(fs::read(out_dir.join("main.aux")).unwrap(), settled);
+        assert!(
+            build(&options).is_err(),
+            "an unfinished build is never a cache hit"
+        );
+    }
+    fs::write(&main, AUX_DOC.replace("See Section", "Read Section")).unwrap();
+    let corrected = build(&options).unwrap();
+    assert_eq!(corrected.tex_runs, 1, "{corrected:#?}");
+    assert!(build(&options).unwrap().skipped);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_precompiled_preamble_survives_a_content_identical_rewrite() {
+    let _test_guard = super::lock();
+    let _environment = bundled_environment();
+    let root = unique_temp_dir("tekai-cache-rewritten-preamble");
+    let _cache = EnvVarGuard::set(
+        "TEKAI_FORMAT_CACHE",
+        root.join("formats").display().to_string(),
+    );
+    let main = root.join("main.tex");
+    fs::write(&main, AUX_DOC).unwrap();
+    let options = BuildOptions {
+        precompile_preamble: true,
+        force: true,
+        ..options(&main, &root.join("out"))
+    };
+    assert!(build(&options).unwrap().preamble_format_used);
+    // Undoing an edit restores the bytes but not the file's timestamps.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&main, AUX_DOC).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let rebuilt = build(&options).unwrap();
+    assert!(rebuilt.preamble_format_used && !rebuilt.preamble_format_built);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_preamble_that_a_format_would_damage_is_typeset_normally() {
+    let _test_guard = super::lock();
+    let _environment = bundled_environment();
+    let root = unique_temp_dir("tekai-cache-unsafe-preamble");
+    let _cache = EnvVarGuard::set(
+        "TEKAI_FORMAT_CACHE",
+        root.join("formats").display().to_string(),
+    );
+    for (name, preamble, precompiles) in [
+        ("plain", r"\usepackage{xcolor}", true),
+        (
+            "jobname",
+            r"\edef\kept{\jobname}\AtBeginDocument{\typeout{job: \kept}}",
+            true,
+        ),
+        ("info", r"\pdfinfo{/Subject (Kept)}", false),
+        ("catalog", r"\pdfcatalog{/Lang (en)}", false),
+        ("map", r"\pdfmapline{=cmr10 CMR10 <cmr10.pfb}", false),
+        ("object", r"\immediate\pdfobj{<< /Kept true >>}", false),
+        (
+            "stack",
+            r"\chardef\kept=\pdfcolorstackinit page {0 g}",
+            false,
+        ),
+        ("seed", r"\pdfsetrandomseed 5", false),
+        ("color", r"\usepackage{xcolor}\color{blue}", false),
+        ("font", r"\font\kept=cmr10 \rpcode\kept`\.=700", false),
+    ] {
+        let directory = root.join(name);
+        fs::create_dir(&directory).unwrap();
+        let main = directory.join("main.tex");
+        fs::write(
+            &main,
+            format!(
+                "\\documentclass{{article}}\n{preamble}\n\\begin{{document}}\nText.\n\\end{{document}}\n"
+            ),
+        )
+        .unwrap();
+        let options = BuildOptions {
+            precompile_preamble: true,
+            force: true,
+            ..options(&main, &directory.join("out"))
+        };
+        for repeat in 0..2 {
+            let report = build(&options).unwrap();
+            assert_eq!(report.preamble_format_used, precompiles, "{name} {repeat}");
+        }
+        if name == "jobname" {
+            let log = fs::read(directory.join("out/main.log")).unwrap();
+            assert!(String::from_utf8_lossy(&log).contains("job: main\n"));
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn assert_pdf_text_when_available(pdf: &Path, expected: &str, stale: &str) {
