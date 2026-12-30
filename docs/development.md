@@ -301,8 +301,12 @@ must preserve dependency filtering and structural fallbacks.
 ### Bundled file lookup
 
 The engine build script splits each pinned USTAR archive into independent
-gzip members. A sorted directory at the end of the embedded data maps
-relative paths to compressed ranges. Tests compare the entire decoded
+gzip members. Small, adjacent TeX inputs share a block of at most 64 KiB
+of uncompressed tar data. Larger inputs, the filename database and the
+top-level notices and manifests each have their own member. A sorted
+directory maps relative paths to compressed ranges. A lookup copies only
+the named file and checks the entire block's gzip checksum before
+publication. Tests compare the entire decoded
 stream against the checked-in tar data, including headers and padding.
 This moves compression to the Rust build and adds per-member overhead to
 the executable. Release builds use the default gzip level to limit the

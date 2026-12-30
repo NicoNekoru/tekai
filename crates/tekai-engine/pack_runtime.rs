@@ -25,34 +25,56 @@ pub fn pack(source: &Path, target: &Path) -> io::Result<()> {
     let mut input = BufReader::with_capacity(128 * 1024, input);
     let mut output = BufWriter::with_capacity(128 * 1024, File::create(target)?);
     let mut rows = Vec::new();
-    loop {
-        let mut header = [0u8; 512];
-        input.read_exact(&mut header)?;
+    // Adjacent small inputs often share most of their contents (font
+    // metrics, encodings, language definitions). Share one deflate window
+    // without making a lookup decode an unbounded run of unrelated files.
+    const BLOCK_LIMIT: u64 = 64 * 1024;
+    let mut header = [0u8; 512];
+    input.read_exact(&mut header)?;
+    while header != [0; 512] {
         let start = output.stream_position()?;
         let mut gzip = GzEncoder::new(&mut output, compression);
-        gzip.write_all(&header)?;
-        if header == [0; 512] {
-            // Read to EOF also checks the original gzip checksum and length.
-            io::copy(&mut input, &mut gzip)?;
-            gzip.finish()?;
-            break;
-        }
-        let entry = tar::Header::from_byte_slice(&header);
-        let path = entry.path()?;
-        if !entry.entry_type().is_file()
-            || path
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-        {
-            return Err(io::Error::other("unexpected runtime tar member"));
-        }
-        let size = entry.size()?.div_ceil(512) * 512;
-        if io::copy(&mut input.by_ref().take(size), &mut gzip)? != size {
-            return Err(io::Error::other("truncated runtime tar member"));
+        let first = rows.len();
+        let mut total = 0;
+        while header != [0; 512] {
+            let entry = tar::Header::from_byte_slice(&header);
+            let path = entry.path()?.into_owned();
+            if !entry.entry_type().is_file()
+                || path
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err(io::Error::other("unexpected runtime tar member"));
+            }
+            let size = entry.size()?.div_ceil(512) * 512;
+            // install_index unpacks whole members. Keep the database and
+            // all top-level manifests and notices in individual members.
+            let shared = path.starts_with("texmf-dist") && path != Path::new("texmf-dist/ls-R");
+            if total != 0 && (!shared || total + 512 + size > BLOCK_LIMIT) {
+                break;
+            }
+            gzip.write_all(&header)?;
+            if io::copy(&mut input.by_ref().take(size), &mut gzip)? != size {
+                return Err(io::Error::other("truncated runtime tar member"));
+            }
+            rows.push((path, start, 0));
+            total += 512 + size;
+            input.read_exact(&mut header)?;
+            if !shared || total >= BLOCK_LIMIT {
+                break;
+            }
         }
         gzip.finish()?;
-        rows.push((path.into_owned(), start, output.stream_position()?));
+        let stop = output.stream_position()?;
+        for row in &mut rows[first..] {
+            row.2 = stop;
+        }
     }
+    // Preserve the end markers and check the original gzip checksum.
+    let mut tail = GzEncoder::new(&mut output, compression);
+    tail.write_all(&header)?;
+    io::copy(&mut input, &mut tail)?;
+    tail.finish()?;
     rows.sort_unstable_by(|a, b| a.0.as_os_str().cmp(b.0.as_os_str()));
     assert!(rows.windows(2).all(|pair| pair[0].0 != pair[1].0));
     let end = output.stream_position()?;

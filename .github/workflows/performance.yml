@@ -551,7 +551,7 @@ jobs:
             printf '%s\n' 'The performance report was not completed. Check the build and runner logs in the artifact. This is not a passing diagnostic result.' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [[ -f "$PERFORMANCE_REPORT_DIR/comparison.md" ]]; then
-            cat "$PERFORMANCE_REPORT_DIR/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+            tee -a "$GITHUB_STEP_SUMMARY" < "$PERFORMANCE_REPORT_DIR/comparison.md"
           else
             printf '\n%s\n' 'The paired comparison was not completed. Its missing report is not a passing performance gate.' >> "$GITHUB_STEP_SUMMARY"
           fi

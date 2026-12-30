@@ -193,14 +193,16 @@ fn install_index(staging: &Path) -> io::Result<()> {
 /// Copy a single verified member, preserving the timestamp used by TeX.
 /// The paths on disk are never interpreted as archive offsets.
 fn decode_file(bytes: &[u8], name: &Path, file: &mut fs::File) -> io::Result<()> {
-    let mut archive = tar::Archive::new(flate2::bufread::GzDecoder::new(bytes));
-    {
-        let mut entry = archive
-            .entries()?
-            .next()
-            .ok_or_else(|| io::Error::other("empty runtime member"))??;
-        if !entry.header().entry_type().is_file() || entry.path()?.as_ref() != name {
+    let decoder = flate2::bufread::GzDecoder::new(bytes);
+    let mut archive = tar::Archive::new(io::BufReader::with_capacity(32 * 1024, decoder));
+    let mut found = false;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
             return Err(io::Error::other("invalid runtime member"));
+        }
+        if entry.path()?.as_ref() != name {
+            continue;
         }
         let mtime = entry.header().mtime()?.max(1);
         let size = entry.size();
@@ -208,8 +210,13 @@ fn decode_file(bytes: &[u8], name: &Path, file: &mut fs::File) -> io::Result<()>
             return Err(io::Error::other("short runtime member"));
         }
         file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))?;
+        found = true;
+        break;
     }
-    // Reading the body alone does not check the gzip CRC and length.
+    if !found {
+        return Err(io::Error::other("missing file in runtime member"));
+    }
+    // Drain the entire block, including any later files, to check its CRC.
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
     Ok(())
 }
@@ -481,6 +488,7 @@ mod tests {
             let mut header = tar::Header::new_gnu();
             header.set_size(bytes.len() as u64);
             header.set_mode(0o644);
+            header.set_mtime(1);
             header.set_cksum();
             archive.append_data(&mut header, name, bytes).unwrap();
         }
@@ -488,6 +496,30 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(&tar).unwrap();
         encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn shared_member_extracts_only_the_requested_file_and_checks_the_tail() {
+        let fixture = UnpackFixture::new();
+        let output = fixture.0.join("out");
+        let padding = vec![42; 34000];
+        let mut block = compressed_files(&[
+            ("a", b"first"),
+            ("b", b"second"),
+            ("nested/c", &padding),
+            ("d", b"last"),
+        ]);
+        for (name, expected) in [("a", "first"), ("b", "second"), ("d", "last")] {
+            let mut file = fs::File::create(&output).unwrap();
+            decode_file(&block, Path::new(name), &mut file).unwrap();
+            assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+        }
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+        let mut file = fs::File::create(&output).unwrap();
+        assert!(decode_file(&block, Path::new("missing"), &mut file).is_err());
+        let crc = block.len() - 8;
+        block[crc] ^= 1;
+        assert!(decode_file(&block, Path::new("a"), &mut file).is_err());
     }
 
     #[test]
