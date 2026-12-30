@@ -158,7 +158,24 @@ fn member_bytes(name: &Path) -> io::Result<&'static [u8]> {
         .ok_or_else(|| io::Error::other(format!("missing bundled input {}", name.display())))
 }
 
+/// An explicitly named sibling of a previously resolved package may not
+/// have been extracted yet. Only known pack members are candidates.
+pub(crate) fn direct_input(root: &Path, path: &Path) -> io::Result<bool> {
+    if !is_indexed(root) {
+        return Ok(false);
+    }
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Ok(false);
+    };
+    if member_bytes(&Path::new("texmf-dist").join(relative)).is_err() {
+        return Ok(false);
+    }
+    materialize(root, path)?;
+    Ok(true)
+}
+
 fn install_index(staging: &Path) -> io::Result<()> {
+    private_directory(&staging.join(".receipts"))?;
     // The filename database drives exactly the same ranking as the full tree.
     // Keep the notices and manifests available outside TeX's search paths.
     for name in [
@@ -197,6 +214,55 @@ fn decode_file(bytes: &[u8], name: &Path, file: &mut fs::File) -> io::Result<()>
     Ok(())
 }
 
+fn receipt_name((dev, inode, secs, nanos): crate::file_identity::ChangeIdentity) -> String {
+    format!("{dev:x}-{inode:x}-{secs:x}-{nanos:x}")
+}
+
+// A build can observe a newly published package after it took its generation
+// timestamp. Record the final inode identity from the publisher's open file,
+// after removing the staging link. Later edits and replacements invalidate it.
+fn record_publication(root: &Path, relative: &Path, file: &fs::File) -> io::Result<()> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::io::Write;
+    let Some(id) = crate::file_identity::change_identity(&file.metadata()?) else {
+        return Ok(());
+    };
+    let dir = open(
+        root.with_file_name(".receipts"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?;
+    let fd = openat(
+        dir,
+        receipt_name(id),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    fs::File::from(fd).write_all(relative.as_os_str().as_encoded_bytes())
+}
+
+/// Check only newly published, exact members of this invocation's bundle.
+/// A location under the cache or a matching filename alone is insufficient.
+pub fn published_input(path: &Path, id: crate::file_identity::ChangeIdentity) -> bool {
+    if !path.iter().any(|part| part == INDEXED) {
+        return false;
+    }
+    let Ok(root) = input_root() else {
+        return false;
+    };
+    let Ok(relative) = path.strip_prefix(&root) else {
+        return false;
+    };
+    if !is_indexed(&root) || member_bytes(&Path::new("texmf-dist").join(relative)).is_err() {
+        return false;
+    }
+    let receipt = root.with_file_name(".receipts").join(receipt_name(id));
+    let expected = relative.as_os_str().as_encoded_bytes();
+    fs::symlink_metadata(&receipt)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == expected.len() as u64)
+        && fs::read(receipt).is_ok_and(|bytes| bytes == expected)
+}
+
 /// Publish only complete files. Traverse each directory relative to its
 /// already-open parent so a symlink cannot redirect writes out of the tree.
 pub(crate) fn materialize(root: &Path, path: &Path) -> io::Result<()> {
@@ -205,7 +271,10 @@ pub(crate) fn materialize(root: &Path, path: &Path) -> io::Result<()> {
     let relative = path
         .strip_prefix(root)
         .map_err(|_| io::Error::other("input outside bundled tree"))?;
-    if !relative.components().all(|p| matches!(p, Component::Normal(_))) {
+    if !relative
+        .components()
+        .all(|p| matches!(p, Component::Normal(_)))
+    {
         return Err(io::Error::other("invalid bundled input path"));
     }
     let name = Path::new("texmf-dist").join(relative);
@@ -239,16 +308,22 @@ pub(crate) fn materialize(root: &Path, path: &Path) -> io::Result<()> {
             Err(Errno::EXIST) => continue,
             Err(e) => return Err(e.into()),
         };
-        let result = decode_file(bytes, &name, &mut fs::File::from(fd)).and_then(|()| {
-            match linkat(&parent, tmp, &parent, leaf, AtFlags::empty()) {
-                Ok(()) => Ok(()),
-                Err(Errno::EXIST) if fs::symlink_metadata(path)?.is_file() => Ok(()),
-                Err(e) => Err(e.into()),
+        let mut file = fs::File::from(fd);
+        let decoded = decode_file(bytes, &name, &mut file);
+        let result = decoded.and_then(|()| {
+            let link = linkat(&parent, tmp, &parent, leaf, AtFlags::empty());
+            match link {
+                Ok(()) => Ok(true),
+                Err(Errno::EXIST) if fs::symlink_metadata(path)?.is_file() => Ok(false),
+                Err(e) => Err(io::Error::from(e)),
             }
         });
         let cleanup = unlinkat(&parent, tmp, AtFlags::empty());
-        result?;
+        let published = result?;
         cleanup?;
+        if published {
+            record_publication(root, relative, &file)?;
+        }
         return Ok(());
     }
     Err(io::Error::other("cannot reserve a TeX input staging file"))
@@ -593,6 +668,9 @@ mod tests {
             }
         });
         assert!(!font.exists());
+        assert!(direct_input(&root, &font).unwrap());
+        assert!(font.is_file());
+        assert!(!direct_input(&root, &root.join("unknown")).unwrap());
         let body = fs::read_to_string(&article).unwrap();
         assert!(body.contains("ProvidesClass"));
         assert!(materialize(&root, &root.join("../escape")).is_err());
@@ -601,6 +679,35 @@ mod tests {
         assert!(fs::read_dir(article.parent().unwrap())
             .unwrap()
             .all(|entry| entry.unwrap().path() == article));
+    }
+
+    #[test]
+    fn publication_proof_is_specific_to_the_installed_file_and_change_time() {
+        let cache = UnpackFixture::new();
+        let mut environment = crate::environment::EnvironmentSession::new().unwrap();
+        crate::environment::EnvironmentSession::scope(environment.as_mut(), || {
+            crate::environment::set(
+                std::ffi::OsStr::new("TEKAI_ENGINE_CACHE"),
+                cache.0.as_os_str(),
+            )
+            .unwrap();
+            let root = input_root().unwrap();
+            let path = root.join("tex/latex/base/article.cls");
+            let font = root.join("fonts/tfm/public/cm/cmr10.tfm");
+            materialize(&root, &path).unwrap();
+            let identity = |p: &Path| {
+                crate::file_identity::change_identity(&fs::metadata(p).unwrap()).unwrap()
+            };
+            let initial = identity(&path);
+            assert!(published_input(&path, initial));
+            assert!(!published_input(&font, initial));
+            let replacement = root.join("replacement");
+            fs::copy(&path, &replacement).unwrap();
+            fs::rename(replacement, &path).unwrap();
+            assert!(!published_input(&path, identity(&path)));
+            fs::write(&path, b"edited").unwrap();
+            assert!(!published_input(&path, identity(&path)));
+        });
     }
 
     #[test]

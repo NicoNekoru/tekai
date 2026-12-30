@@ -422,7 +422,7 @@ impl BuildGeneration {
             if is_owned_generated_format(path, &self.owned_format_directories) {
                 continue;
             }
-            let Some((_, _, seconds, nanos)) = metadata.identity else {
+            let Some(identity @ (_, _, seconds, nanos)) = metadata.identity else {
                 // Without a reliable change timestamp, bytes observed after
                 // the engine exits cannot prove what the engine consumed;
                 // publication declines these generations rather than failing
@@ -430,7 +430,10 @@ impl BuildGeneration {
                 continue;
             };
             let changed_ns = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
-            if changed_ns < 0 || changed_ns as u128 >= self.started_ns {
+            if changed_ns < 0
+                || (changed_ns as u128 >= self.started_ns
+                    && !tekai_engine::runtime::published_input(path, identity))
+            {
                 return Ok(Some(input.path.clone()));
             }
         }

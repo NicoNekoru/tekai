@@ -34,8 +34,10 @@ Use `cargo run -- <command>` while developing the CLI itself.
 
 The default `tekai-engine` path needs no TeX Live or MacTeX installation.
 The executable embeds a pinned set of packages, fonts, maps, the LaTeX format,
-and a BibTeX implementation. It extracts its bundled data into the engine
-cache on first use, without network access or a helper program. File lookup
+and a BibTeX implementation. On first use Tekai installs the search index
+and extracts packages and fonts as needed into its engine cache. Existing
+complete installations remain usable. No network access or helper program
+is needed. File lookup
 uses project files, explicit search paths, standard personal/site addition
 trees, the bundle, and packages installed with Tekai. It never invokes
 `kpsewhich` or imports a system

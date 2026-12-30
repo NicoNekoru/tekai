@@ -32,7 +32,9 @@ pub fn pack(source: &Path, target: &Path) -> io::Result<()> {
         let entry = tar::Header::from_byte_slice(&header);
         let path = entry.path()?;
         if !entry.entry_type().is_file()
-            || path.components().any(|c| !matches!(c, Component::Normal(_)))
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
         {
             return Err(io::Error::other("unexpected runtime tar member"));
         }

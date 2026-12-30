@@ -15865,6 +15865,71 @@ unsafe fn gettoken_with_state(
             4095 as halfword + (*__tekai_state_generated_pdftexextra).curcs;
     };
 }
+/// Move an ordinary run of unexpanded argument tokens to the argument list.
+/// A free-list prefix already has the same links that repeated getavail calls
+/// would construct. Preserve those links, rewriting just the two endpoints.
+///
+/// # Safety
+/// The state is the current invocation. As in macrocall, the live input list,
+/// argument tail and free list must be disjoint. The caller handles grouping,
+/// delimiter matches, input transitions and all exceptional tokens.
+#[inline]
+unsafe fn collect_argument_run(
+    state: *mut crate::generated::pdftexextra::State,
+    tail: halfword,
+    delimiter: halfword,
+) -> (halfword, halfword) {
+    const NULL: halfword = -268435455;
+    if (*state).curinput.statefield != 0 || (*state).writenoexpanding != 0 {
+        return (tail, 0);
+    }
+    let mem = (*state).zmem;
+    let mut input = (*state).curinput.locfield;
+    let mut free = (*state).avail;
+    let mut last = tail;
+    let mut count = 0;
+    let mut meaning = (0, 0, 0);
+    while input != NULL && free != NULL {
+        let node = mem.offset(input as isize);
+        let token = (*node).hh.v.LH;
+        if token == delimiter || token == (*state).partoken {
+            break;
+        }
+        if token > 4095 {
+            let cs = token - 4095;
+            let entry = (*state).zeqtb.offset(cs as isize);
+            let cmd = (*entry).hh.u.B0 as eightbits;
+            if cmd >= 116 || matches!(cmd, 4 | 5) {
+                break;
+            }
+            meaning = (cs, cmd, (*entry).hh.v.RH);
+        } else if matches!(token, 768..=1023 | 1536..=4094) {
+            meaning = (0, (token / 256) as eightbits, token % 256);
+        } else {
+            break;
+        }
+        let target = mem.offset(free as isize);
+        (*target).hh.v.LH = token;
+        last = free;
+        free = (*target).hh.v.RH;
+        input = (*node).hh.v.RH;
+        count += 1;
+    }
+    if count != 0 {
+        (*mem.offset(tail as isize)).hh.v.RH = (*state).avail;
+        (*mem.offset(last as isize)).hh.v.RH = NULL;
+        (*state).avail = free;
+        (*state).dynused += count;
+        (*state).curinput.locfield = input;
+        (*state).nonewcontrolsequence = true_0 as boolean;
+        (*state).curcs = meaning.0;
+        (*state).curcmd = meaning.1;
+        (*state).curchr = meaning.2;
+        (*state).curtok = (*mem.offset(last as isize)).hh.v.LH;
+    }
+    (last, count)
+}
+
 pub unsafe fn macrocall() {
     let state = unsafe { crate::generated::pdftexextra::state() };
     unsafe { macrocall_with_state(state) }
@@ -15965,6 +16030,20 @@ unsafe fn macrocall_with_state(
                 m = 0 as ::core::ffi::c_int as halfword;
             }
             '_lab22: loop {
+                // Only a delimited argument with no partial delimiter match
+                // can consume multiple top-level tokens here.
+                if s == r && s != -268435455 {
+                    let delimiter = (*mem.offset(r as isize)).hh.v.LH;
+                    if !(3328..=3584).contains(&delimiter) {
+                        let (tail, copied) = collect_argument_run(
+                            __tekai_state_generated_pdftexextra,
+                            p,
+                            delimiter,
+                        );
+                        p = tail;
+                        m += copied;
+                    }
+                }
                 gettoken_with_state(__tekai_state_generated_pdftexextra);
                 if (*__tekai_state_generated_pdftexextra).curtok
                     == (*mem.offset(r as isize)).hh.v.LH
@@ -16135,6 +16214,13 @@ unsafe fn macrocall_with_state(
                                 (*mem.offset(q as isize)).hh.v.LH =
                                     (*__tekai_state_generated_pdftexextra).curtok;
                                 p = q;
+                                // Within a group only braces affect depth.
+                                // Leave them and any special input to gettoken.
+                                (p, _) = collect_argument_run(
+                                    __tekai_state_generated_pdftexextra,
+                                    p,
+                                    -268435455,
+                                );
                                 gettoken_with_state(__tekai_state_generated_pdftexextra);
                                 if (*__tekai_state_generated_pdftexextra).curtok
                                     == (*__tekai_state_generated_pdftexextra).partoken
@@ -83610,6 +83696,88 @@ fn list_scanner_matches_full_scanner() {
         for command in 0..=119 {
             check(4095 + 2, command, 0);
             check(4095 + 2, command, 1);
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn argument_run_matches_individual_reads_and_allocations() {
+    const NULL: halfword = -268435455;
+    const TAIL: halfword = 9;
+    const FREE: halfword = 10;
+    let mut nodes = [memoryword { gr: 0.0 }; 16];
+    let mut meanings = vec![memoryword { gr: 0.0 }; 29339];
+    crate::invocation_state::with_fixture(|| unsafe {
+        let state = crate::generated::pdftexextra::state();
+        (*state).zmem = nodes.as_mut_ptr();
+        (*state).zeqtb = meanings.as_mut_ptr();
+        (*(*state).zeqtb.add(2)).hh.u.B0 = 114;
+        (*(*state).zeqtb.add(2)).hh.v.RH = 123;
+        (*(*state).zeqtb.add(3)).hh.u.B0 = 119;
+        (*(*state).zeqtb.add(4)).hh.u.B0 = 4;
+        (*state).partoken = 4095 + 5;
+        let mem = (*state).zmem;
+        for stop in [256, 512, 1024, 1281, 4095, 4098, 4099, 4100, 3053] {
+            let tokens = [3072, 4097, 2592, 2833, stop, 3000];
+            for available in 0..=6 {
+                let expected = available.min(4);
+                let run = |bulk: bool| {
+                    for index in 0..16 {
+                        *mem.add(index) = memoryword { gr: 0.0 };
+                    }
+                    for (i, token) in tokens.iter().enumerate() {
+                        (*mem.add(i + 1)).hh.v.LH = *token;
+                        (*mem.add(i + 1)).hh.v.RH = i as halfword + 2;
+                    }
+                    (*mem.add(tokens.len())).hh.v.RH = NULL;
+                    (*mem.offset(TAIL as isize)).hh.v.RH = NULL;
+                    let mut free = NULL;
+                    for i in 0..available {
+                        (*mem.offset((FREE + i) as isize)).hh.v.RH = free;
+                        free = FREE + i;
+                    }
+                    (*state).avail = free;
+                    (*state).dynused = 17;
+                    (*state).curinput.statefield = 0;
+                    (*state).curinput.locfield = 1;
+                    (*state).nonewcontrolsequence = 0;
+                    (*state).curcmd = 0;
+                    (*state).curchr = 0;
+                    (*state).curcs = 0;
+                    (*state).curtok = 0;
+                    let mut tail = TAIL;
+                    if bulk {
+                        let (end, count) = collect_argument_run(state, tail, 3053);
+                        assert_eq!(count, expected);
+                        tail = end;
+                    } else {
+                        for _ in 0..expected {
+                            gettoken_with_state(state);
+                            let next = getavail_with_state(state);
+                            (*mem.offset(tail as isize)).hh.v.RH = next;
+                            (*mem.offset(next as isize)).hh.v.LH = (*state).curtok;
+                            tail = next;
+                        }
+                    }
+                    let words = (0..16)
+                        .map(|i| ((*mem.add(i)).hh.v.LH, (*mem.add(i)).hh.v.RH))
+                        .collect::<Vec<_>>();
+                    (
+                        words,
+                        tail,
+                        (*state).avail,
+                        (*state).dynused,
+                        (*state).curinput.locfield,
+                        (*state).nonewcontrolsequence,
+                        (*state).curcmd,
+                        (*state).curchr,
+                        (*state).curcs,
+                        (*state).curtok,
+                    )
+                };
+                assert_eq!(run(true), run(false), "stop {stop}, free {available}");
+            }
         }
     });
 }

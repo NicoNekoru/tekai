@@ -81,7 +81,11 @@ def summarize(rows, mode):
     times = {label: [row['wall_ms'] for row in rows
                      if row['label'] == label and row['mode'] == mode] for label in LABELS}
     ratios = [c / b for b, c in zip(times['baseline'], times['candidate'], strict=True)]
+    # Keep engine-reported pass durations separate from parent wall time.
+    tex = {label: [sum(row['tex_pass_ms']) for row in rows
+                   if row['label'] == label and row['mode'] == mode] for label in LABELS}
     return {'median_ms': {label: median(values) for label, values in times.items()},
+            'reported_median_tex_total_ms': {label: median(values) for label, values in tex.items()},
             'median_paired_change_pct': 100 * (median(ratios) - 1)}
 
 

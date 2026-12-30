@@ -264,8 +264,9 @@ jobs:
                   print('Installed', len(installed), 'paths and', sum(p.stat().st_size for p in installed if p.is_file()), 'bytes')
           PY
       - name: Check concurrent publication and tar identity
+        if: ${{ !cancelled() }}
         run: |
-          cargo test --locked -p tekai-engine --release --lib -- runtime::tests::indexed_install embedded::tests --test-threads=1
+          cargo test --locked -p tekai-engine --release --lib -- runtime::tests::indexed_install runtime::tests::publication_proof generated::pdftex0::argument_run embedded::tests --test-threads=1
 
   runtime:
     name: Runtime diagnostics (${{ matrix.os }})

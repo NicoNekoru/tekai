@@ -372,7 +372,9 @@ fn check_direct_path(path: &Path) -> Option<PathBuf> {
     if path_is_readable(&path) {
         return Some(path);
     }
-    None
+    let root = crate::runtime::installed_bundle_root()?;
+    let result = crate::runtime::direct_input(&root, &path);
+    require_input(&path.to_string_lossy(), result).then_some(path)
 }
 
 pub(crate) fn check_format_path(path: &Path) -> io::Result<Option<PathBuf>> {
@@ -664,6 +666,17 @@ fn find_format_path(name: &str) -> io::Result<Option<PathBuf>> {
     Ok(embedded_pdflatex_format(name))
 }
 
+fn require_input<T>(candidate: &str, result: io::Result<T>) -> T {
+    result.unwrap_or_else(|error| {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "tekai: cannot load input {candidate:?}: {error}"
+        );
+        crate::termination::exit(1);
+    })
+}
+
 fn find_file_path(name: &str, format: c_uint) -> Option<PathBuf> {
     assert_ne!(
         format, KPSE_FMT_FORMAT,
@@ -678,17 +691,8 @@ fn find_file_path(name: &str, format: c_uint) -> Option<PathBuf> {
 
     let base = crate::working_directory::current().ok()?;
     with_candidate_names(name, format, |candidate| {
-        match search_input(&base, candidate, format, search_paths(format)) {
-            Ok(found) => found.map(|found| found.path),
-            Err(error) => {
-                use std::io::Write;
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "tekai: cannot load input {candidate:?}: {error}"
-                );
-                crate::termination::exit(1);
-            }
-        }
+        let result = search_input(&base, candidate, format, search_paths(format));
+        require_input(candidate, result).map(|found| found.path)
     })
 }
 
@@ -835,11 +839,12 @@ fn locate_in_session(
     extension: &str,
 ) -> io::Result<Option<InputLocation>> {
     let doc_dir = crate::working_directory::resolve(doc_dir)?;
-    crate::runtime::input_root()?;
+    let root = crate::runtime::input_root()?;
     let requested = Path::new(candidate);
     if requested.is_absolute() || candidate.starts_with("./") || candidate.starts_with("../") {
         let path = doc_dir.join(requested);
-        return Ok(path.is_file().then_some(InputLocation {
+        let found = path.is_file() || crate::runtime::direct_input(&root, &path)?;
+        return Ok(found.then_some(InputLocation {
             path,
             source: "direct",
         }));

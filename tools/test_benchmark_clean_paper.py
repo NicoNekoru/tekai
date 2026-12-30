@@ -78,6 +78,7 @@ class PaperTests(unittest.TestCase):
             result = paper.summarize(rows, mode)
             self.assertEqual(result['median_ms'], dict(baseline=1000, candidate=750))
             self.assertEqual(result['median_paired_change_pct'], -25)
+            self.assertEqual(result['reported_median_tex_total_ms'], dict(baseline=12, candidate=12))
 
     def test_rejects_incomplete_or_changed_outputs(self):
         with self.assertRaisesRegex(paper.BenchmarkError, '50 pages'):

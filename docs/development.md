@@ -308,14 +308,16 @@ python3 -B tools/benchmark_clean_paper.py \
 
 Each of the six pairs per mode alternates binary order. Every invocation
 gets a fresh LeJEPA source copy, output directory, home, and empty auxiliary,
-BibTeX and preamble caches. In `empty` mode the timer includes unpacking TeX
-and preparing the engine format. In `installed` mode each binary retains
-only its own TeX installation and raw format from its first empty run.
+BibTeX and preamble caches. In `empty` mode the timer includes preparing
+the runtime, unpacking required files and preparing the engine format.
+In `installed` mode each binary retains only its own TeX inputs and raw
+format from its first empty run.
 The OS file cache remains in use.
 
 Elapsed time runs from launching the CLI through process completion.
 The report records individual samples, per-binary medians and the median
-paired percentage change. The benchmark checks convergence, bibliography
+paired percentage change. The engine-reported time in TeX passes is a
+separate diagnostic. The benchmark checks convergence, bibliography
 processing, 50 pages and identical extracted text outside the timer.
 Timing is advisory. The paired performance gate and rendered pdfTeX
 comparison still run separately.
