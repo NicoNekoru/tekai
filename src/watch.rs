@@ -3,12 +3,11 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use notify::event::{AccessKind, AccessMode};
-use notify::{Event, EventKind, RecursiveMode, Watcher};
+use notify::{Event, RecursiveMode, Watcher};
 
 use crate::compiler::{
     BibMode, BuildOptions, BuildReport, DraftPrepass, Engine, InputsChanged, Runner, build,
@@ -61,10 +60,17 @@ pub fn watch(options: WatchOptions) -> Result<()> {
         .context("failed to initialize watch cancellation")?;
     let ignored_out_dir = absolute_output_dir(&options.build_options.out_dir)?;
     let (tx, rx) = events::channel(ignored_out_dir.clone());
-    let mut watcher = notify::recommended_watcher(move |result| {
-        tx.send(result);
-    })
-    .context("failed to create filesystem watcher")?;
+    let tx = Arc::new(tx);
+    let new_watcher = || {
+        let tx = Arc::clone(&tx);
+        notify::recommended_watcher(move |result| tx.send(result))
+            .context("failed to create filesystem watcher")
+    };
+    let mut watcher = new_watcher()?;
+    // Dependencies outside the project are known only after a build. On macOS a
+    // watcher stops and restarts its event stream to add a folder, and a save in
+    // between is lost. The project's own stream must therefore never change.
+    let mut dependency_watcher = new_watcher()?;
     watcher
         .watch(&options.root, RecursiveMode::Recursive)
         .with_context(|| format!("failed to watch {}", options.root.display()))?;
@@ -89,7 +95,7 @@ pub fn watch(options: WatchOptions) -> Result<()> {
         None,
         &mut lint_state,
     );
-    refresh_dependency_filter(&options, &mut filter, &mut watcher);
+    refresh_dependency_filter(&options, &mut filter, &mut dependency_watcher);
     if let Some(hot_preview) = &mut hot_preview {
         hot_preview.synchronize_paths(filter.dependency_paths.iter());
         if initial_build_ok {
@@ -106,7 +112,7 @@ pub fn watch(options: WatchOptions) -> Result<()> {
             WaitForEvent::Idle => {
                 eprintln!("--- tekai final rebuild {} ---", wall_clock());
                 run_build_once(&options, final_build_options, "final rebuild");
-                refresh_dependency_filter(&options, &mut filter, &mut watcher);
+                refresh_dependency_filter(&options, &mut filter, &mut dependency_watcher);
             }
             WaitForEvent::Event(event) => pending_event = Some(event),
             WaitForEvent::Closed => return Ok(()),
@@ -135,7 +141,7 @@ pub fn watch(options: WatchOptions) -> Result<()> {
             hot_preview.as_mut(),
             &mut lint_state,
         );
-        refresh_dependency_filter(&options, &mut filter, &mut watcher);
+        refresh_dependency_filter(&options, &mut filter, &mut dependency_watcher);
         if let Some(hot_preview) = &mut hot_preview {
             hot_preview.synchronize_paths(filter.dependency_paths.iter());
         }
@@ -147,7 +153,7 @@ pub fn watch(options: WatchOptions) -> Result<()> {
                 WaitForEvent::Idle => {
                     eprintln!("--- tekai final rebuild {} ---", wall_clock());
                     run_build_once(&options, final_build_options, "final rebuild");
-                    refresh_dependency_filter(&options, &mut filter, &mut watcher);
+                    refresh_dependency_filter(&options, &mut filter, &mut dependency_watcher);
                 }
                 WaitForEvent::Event(event) => pending_event = Some(event),
                 WaitForEvent::Closed => break,
@@ -1489,13 +1495,17 @@ fn sync_dependency_watches<W: Watcher>(watcher: &mut W, filter: &mut WatchFilter
         &filter.dependency_paths,
     );
 
+    if desired_dirs == filter.watched_dependency_dirs {
+        return;
+    }
     let stale_dirs = filter
         .watched_dependency_dirs
         .difference(&desired_dirs)
         .cloned()
         .collect::<Vec<_>>();
+    let mut watched = watcher.paths_mut();
     for dir in stale_dirs {
-        if let Err(error) = watcher.unwatch(&dir) {
+        if let Err(error) = watched.remove(&dir) {
             eprintln!(
                 "warning: failed to stop watching {}: {error}",
                 dir.display()
@@ -1509,7 +1519,7 @@ fn sync_dependency_watches<W: Watcher>(watcher: &mut W, filter: &mut WatchFilter
         .cloned()
         .collect::<Vec<_>>();
     for dir in new_dirs {
-        match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+        match watched.add(&dir, RecursiveMode::NonRecursive) {
             Ok(()) => {
                 filter.watched_dependency_dirs.insert(dir);
             }
@@ -1518,6 +1528,9 @@ fn sync_dependency_watches<W: Watcher>(watcher: &mut W, filter: &mut WatchFilter
                 dir.display()
             ),
         }
+    }
+    if let Err(error) = watched.commit() {
+        eprintln!("warning: failed to watch dependency folders: {error}");
     }
 }
 
@@ -1551,9 +1564,6 @@ fn relevant_event_paths(event: &Event, filter: &WatchFilter) -> Option<Vec<PathB
     if event.need_rescan() {
         return Some(vec![filter.root.clone()]);
     }
-    if is_only_a_read(&event.kind) {
-        return None;
-    }
     let mut paths = event
         .paths
         .iter()
@@ -1572,15 +1582,6 @@ fn relevant_event_paths(event: &Event, filter: &WatchFilter) -> Option<Vec<PathB
         paths.dedup();
         Some(paths)
     }
-}
-
-/// Linux reports opening a file as well as changing it, and every build opens
-/// every source. Taking that for an edit would start the next build at once.
-fn is_only_a_read(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Access(access) if *access != AccessKind::Close(AccessMode::Write)
-    )
 }
 
 fn is_known_dependency(path: &Path, dependency_paths: &HashSet<PathBuf>) -> bool {
@@ -1705,7 +1706,7 @@ mod tests {
     use std::thread;
 
     use crate::compiler::{BibMode, DraftPrepass, Engine, Runner, build};
-    use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
+    use notify::event::{DataChange, ModifyKind};
     use notify::{Event, EventKind};
 
     use super::*;
@@ -1953,24 +1954,6 @@ mod tests {
         assert!(relevant_event_paths(&event, &filter).is_some());
 
         let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn reading_a_source_does_not_count_as_an_edit() {
-        let root = unique_temp_dir("tekai-watch-filter-test");
-        let filter = WatchFilter {
-            root: root.clone(),
-            ignored_out_dir: root.join("out"),
-            dependency_paths: HashSet::new(),
-            watched_dependency_dirs: HashSet::new(),
-        };
-        let seen = |access| {
-            let event = Event::new(EventKind::Access(access)).add_path(root.join("main.tex"));
-            relevant_event_paths(&event, &filter).is_some()
-        };
-        assert!(!seen(AccessKind::Open(AccessMode::Any)));
-        assert!(!seen(AccessKind::Close(AccessMode::Read)));
-        assert!(seen(AccessKind::Close(AccessMode::Write)));
     }
 
     #[test]

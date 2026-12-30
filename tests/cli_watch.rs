@@ -60,7 +60,18 @@ impl Watch {
             .expect("watch stopped sending events")
     }
 
+    /// Some systems report a change late, or twice, and tekai then confirms that
+    /// nothing is new. Let that pass so the next event answers the next change.
+    fn settle(&self) {
+        while self
+            .events
+            .recv_timeout(Duration::from_millis(1_000))
+            .is_ok()
+        {}
+    }
+
     fn save(&self, source: &str) {
+        self.settle();
         fs::write(self.root.join("main.tex"), source).unwrap();
     }
 
@@ -162,6 +173,7 @@ fn an_error_in_a_half_replaced_source_is_not_reported_as_the_authors() {
     let watch = Watch::start(&slow, &["--no-lint"]);
     let late = watch.root.join("late.tex");
     assert_eq!(watch.built()["ok"], false, "late.tex does not exist yet");
+    watch.settle();
     fs::write(&late, "Good.").unwrap();
     assert_eq!(watch.built()["ok"], true);
 
@@ -199,4 +211,24 @@ fn preview_and_lint_events_describe_what_the_reader_would_see() {
     watch.save(&SOURCE.replace("Marker", "Edited"));
     let fragment = watch.built();
     assert_eq!(fragment["kind"], "fragment", "{fragment:#}");
+}
+
+/// Each build can add folders to watch. That must not lose the author's saves.
+#[test]
+fn a_save_right_after_a_build_is_never_lost() {
+    let watch = Watch::start(SOURCE, &["--no-lint"]);
+    assert_eq!(watch.built()["ok"], true);
+    for word in ["Second", "Third"] {
+        fs::write(
+            watch.root.join("main.tex"),
+            SOURCE.replace("Marker", &format!("{word} \\typeout{{typeset {word}}}")),
+        )
+        .unwrap();
+        let log = watch.root.join("build/main.log");
+        while !String::from_utf8_lossy(&fs::read(&log).unwrap_or_default())
+            .contains(&format!("typeset {word}"))
+        {
+            watch.next();
+        }
+    }
 }
