@@ -305,7 +305,10 @@ gzip members. A sorted directory at the end of the embedded data maps
 relative paths to compressed ranges. Tests compare the entire decoded
 stream against the checked-in tar data, including headers and padding.
 This moves compression to the Rust build and adds per-member overhead to
-the executable.
+the executable. Release builds use the default gzip level to limit the
+size of the embedded packs. Debug builds use fast compression to keep
+local rebuilds cheap. Both produce the same decoded archive and use the
+same lookup and verification code.
 
 `runtime::input_root()` prefers an existing full installation. Otherwise
 it prepares `indexed-v1/texmf-<bundle-id>` with the filename database and

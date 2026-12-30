@@ -472,6 +472,7 @@ jobs:
         if: ${{ !cancelled() && steps.metadata.outcome == 'success' && github.event_name == 'pull_request' }}
         timeout-minutes: 16
         run: |
+          wc -c "$BASELINE_TARGET_DIR/release/tekai" "$CARGO_TARGET_DIR/release/tekai"
           python3 -B tools/benchmark_clean_paper.py \
             --baseline "$BASELINE_TARGET_DIR/release/tekai" \
             --candidate "$CARGO_TARGET_DIR/release/tekai" \

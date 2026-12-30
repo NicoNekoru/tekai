@@ -13,6 +13,14 @@ fn word(n: u64) -> [u8; 4] {
 }
 
 pub fn pack(source: &Path, target: &Path) -> io::Result<()> {
+    // Both packs ship inside the executable, including for launches that
+    // never touch TeX. Spend more time compressing them for distribution.
+    // Cargo sets PROFILE for the target even when build.rs is unoptimized.
+    let compression = if std::env::var("PROFILE").as_deref() == Ok("release") {
+        Compression::default()
+    } else {
+        Compression::fast()
+    };
     let input = GzDecoder::new(BufReader::new(File::open(source)?));
     let mut input = BufReader::with_capacity(128 * 1024, input);
     let mut output = BufWriter::with_capacity(128 * 1024, File::create(target)?);
@@ -21,7 +29,7 @@ pub fn pack(source: &Path, target: &Path) -> io::Result<()> {
         let mut header = [0u8; 512];
         input.read_exact(&mut header)?;
         let start = output.stream_position()?;
-        let mut gzip = GzEncoder::new(&mut output, Compression::fast());
+        let mut gzip = GzEncoder::new(&mut output, compression);
         gzip.write_all(&header)?;
         if header == [0; 512] {
             // Read to EOF also checks the original gzip checksum and length.
