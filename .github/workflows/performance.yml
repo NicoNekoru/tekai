@@ -215,7 +215,7 @@ jobs:
 
   clean-paper-profile:
     if: github.event_name == 'pull_request'
-    name: Count TeX operations on LeJEPA
+    name: Check indexed engine and measure clean LeJEPA
     runs-on: macos-15
     timeout-minutes: 18
     steps:
@@ -225,38 +225,47 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.13'
-      - name: Instrument a separate build for operation counts only
+      - name: Build the exact compiler
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt
           rustup default "$RUST_TOOLCHAIN"
-          python3 - <<'PY'
-          from pathlib import Path
-          root = Path('crates/tekai-engine/src')
-          lib = root / 'lib.rs'
-          lib.write_text(lib.read_text()+'''
-          thread_local! { static COUNTS: std::cell::RefCell<[u64; 256]> = const { std::cell::RefCell::new([0;256]) }; }
-          fn count(i: usize) { COUNTS.with(|v| v.borrow_mut()[i] += 1); }
-          pub fn show_counts() { COUNTS.with(|v| eprintln!("COUNTS {:?}",v.borrow())); }
-          ''')
-          main = Path('src/main.rs')
-          main.write_text(main.read_text().replace('let completion = result.context(', 'tekai_engine::show_counts(); let completion = result.context('))
-          source = root / 'generated/pdftex0.rs'
-          s = source.read_text()
-          for i, name in enumerate(('getnext_with_state','getnext_full','getavail_with_state','macrocall_with_state','zbegintokenlist_with_state','endtokenlist_with_state','expand_with_state','zidlookup','backinput_with_state','zflushlist_with_state','gettoken_with_state','getxtoken_with_state','endname','zgetnode','maincontrol')):
-              pos = s.index('{',s.index('unsafe fn '+name+'(')) + 1
-              s = s[:pos] + f' crate::count({i}); ' + s[pos:]
-              print(i,name)
-          s = s.replace('let command = (*meaning).hh.u.B0 as eightbits;', 'let command = (*meaning).hh.u.B0 as eightbits; crate::count(64 + usize::from(command.min(190)));',1)
-          s = s.replace('let command = (token / 256) as eightbits;', 'let command = (token / 256) as eightbits; crate::count(32 + usize::from(command.min(15)));',1)
-          s = s.replace('if (*mem.offset(r as isize)).hh.v.LH != 3584 as ::core::ffi::c_int {', 'if (*mem.offset(r as isize)).hh.v.LH != 3584 as ::core::ffi::c_int { crate::count(15);',1)
-          source.write_text(s)
-          PY
           cargo build --locked --release --bin tekai --no-default-features
-          work="$(mktemp -d)"
-          export TEKAI_TEXMF_MODE=bundled TEKAI_ENGINE_CACHE="$work/engine"
-          export TEKAI_FORMAT_CACHE="$work/fmt" TEKAI_BIBTEX_CACHE="$work/bib" TEKAI_AUX_CACHE="$work/aux"
-          target/release/tekai build examples/arXiv-2511.08544v3/main.tex --out-dir "$work/out" --force 2>&1 | tee "$work/counts.log"
-          grep '^COUNTS' "$work/counts.log"
+      - name: Inspect formatting separately
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all --check
+      - name: Measure fresh outputs and profile separate TeX runs
+        if: ${{ !cancelled() }}
+        env:
+          PYTHONPATH: tools
+        run: |
+          python3 -B - <<'PY'
+          from benchmark_runtime import Supervisor, isolated_environment
+          from contextlib import closing
+          import json, time, shutil, tempfile
+          from pathlib import Path
+          exe = Path("target/release/tekai").resolve()
+          with tempfile.TemporaryDirectory() as d:
+              root = Path(d).resolve()
+              with closing(Supervisor(root, 120, time.monotonic() + 500)) as timer:
+                  for i in range(4):
+                      run = root / str(i)
+                      run.mkdir()
+                      env = isolated_environment(run)
+                      env['TEKAI_ENGINE_CACHE'] = str(root / 'installed')
+                      src = shutil.copytree('examples/arXiv-2511.08544v3', run / 'src')
+                      cmd = [exe, 'build', 'main.tex', '--out-dir', run / 'out', '--force']
+                      if i == 3:
+                          res = timer.execute(cmd, src, dict(env, TEKAI_ENGINE_PROFILE='1'))
+                          print(res['stderr_tail'])
+                      else:
+                          res = timer.execute(cmd+['--report-json'], src, env)
+                          print("LeJEPA", i, res['seconds'], res['stdout'], flush=True)
+                  installed = list((root / 'installed').rglob('*'))
+                  print('Installed', len(installed), 'paths and', sum(p.stat().st_size for p in installed if p.is_file()), 'bytes')
+          PY
+      - name: Check concurrent publication and tar identity
+        run: |
+          cargo test --locked -p tekai-engine --release --lib -- runtime::tests::indexed_install embedded::tests --test-threads=1
 
   runtime:
     name: Runtime diagnostics (${{ matrix.os }})

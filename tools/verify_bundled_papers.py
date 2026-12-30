@@ -117,6 +117,33 @@ def require_current_runtime_cache(tree, engine_cache, bundle_id, format_id):
         raise ValueError("Candidate raw format receipt does not identify the current embedded format")
 
 
+def reference_tree(work, bundle_id):
+    """Give upstream pdfTeX the full distribution, independent of candidate lookups."""
+    destination = work / "upstream-tree"
+    destination.mkdir()
+    sources = [bundle.DEST / name for name in ("texmf.tar.gz", "font-outlines.tar.gz")]
+    digest = hashlib.sha256()
+    for source in sources:
+        with source.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    if digest.hexdigest() != bundle_id:
+        raise ValueError("Checked-in reference bundle checksum mismatch")
+    for source in sources:
+        with tarfile.open(source, mode="r:gz") as archive:
+            for entry in archive:
+                path = PurePosixPath(entry.name)
+                if not entry.isfile() or path.is_absolute() or ".." in path.parts:
+                    raise ValueError("Unexpected file in reference bundle")
+                if path.parts[:1] == ("texmf-dist",):
+                    target = destination / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.extractfile(entry) as data, target.open("xb") as output:
+                        shutil.copyfileobj(data, output)
+                    os.utime(target, (entry.mtime, entry.mtime))
+    return destination / "texmf-dist"
+
+
 def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, default=bundle.ROOT / "target/debug/tekai")
@@ -160,6 +187,7 @@ def _main():
             "stack_size = 10000", "save_size = 200000", "param_size = 20000",
             "shell_escape = f", "openout_any = a",
         ]) + "\n")
+        tree = reference_tree(work, report["bundle"])
         cases = [(case, suffix, bundle.ROOT / "examples" / case) for case, suffix in CASES]
         math_source = work / "math-source"
         document(math_source, math_document(0))
@@ -190,8 +218,9 @@ def _main():
                 if build["skipped"] or build["pdf_tex_runs"] < 1:
                     raise ValueError("Math edit produced no new PDF")
             engine_cache = Path(env["TEKAI_ENGINE_CACHE"])
-            tree = next(engine_cache.glob("texmf-*/texmf-dist"))
-            require_current_runtime_cache(tree, engine_cache, report["bundle"], format_id)
+            cache = engine_cache / "indexed-v1"
+            candidate_tree = next((cache if cache.exists() else engine_cache).glob("texmf-*/texmf-dist"))
+            require_current_runtime_cache(candidate_tree, engine_cache, report["bundle"], format_id)
             reference = work / case
             reference.mkdir()
             for path in candidate.iterdir():

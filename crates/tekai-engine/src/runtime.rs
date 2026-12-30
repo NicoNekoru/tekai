@@ -67,13 +67,20 @@ impl RuntimeSession {
     }
 }
 
+/// Request a fully unpacked distribution, including documentation and source.
 pub fn texmf_root() -> io::Result<PathBuf> {
+    crate::search::mode()?;
+    install_bundle(&selected_cache_root(), false)
+}
+
+/// Prepare search metadata. Existing full installations remain usable.
+pub fn input_root() -> io::Result<PathBuf> {
     crate::search::mode()?;
     ACTIVE.with(|active| {
         let Some(pointer) = active.get() else {
             // Utility calls have no invocation owner. The on-disk completion
             // receipt stays fast, but no previous environment root is retained.
-            return install_bundle(&cache_root());
+            return install_bundle(&cache_root(), true);
         };
         // SAFETY Only the private closure scope registers this pinned owner.
         // Root storage uses RefCell and never exposes a borrowed path.
@@ -83,7 +90,7 @@ pub fn texmf_root() -> io::Result<PathBuf> {
             .try_borrow_mut()
             .map_err(|_| io::Error::other("recursive runtime installation"))?;
         root.get_or_insert_with(|| {
-            install_bundle(&session.cache_root).map_err(|error| error.to_string())
+            install_bundle(&session.cache_root, true).map_err(|error| error.to_string())
         })
         .as_ref()
         .cloned()
@@ -121,12 +128,150 @@ pub(crate) fn selected_cache_root() -> PathBuf {
     })
 }
 
-fn install_bundle(cache: &Path) -> io::Result<PathBuf> {
+const INDEXED: &str = "indexed-v1";
+
+pub(crate) fn is_indexed(root: &Path) -> bool {
+    root.ancestors()
+        .nth(2)
+        .is_some_and(|dir| dir.ends_with(INDEXED))
+}
+
+fn private_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(path)?.is_dir() {
+                Ok(())
+            } else {
+                Err(io::Error::other("invalid TeX input cache directory"))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn member_bytes(name: &Path) -> io::Result<&'static [u8]> {
+    crate::embedded::packs()
+        .iter()
+        .find_map(|pack| pack.member(name))
+        .ok_or_else(|| io::Error::other(format!("missing bundled input {}", name.display())))
+}
+
+fn install_index(staging: &Path) -> io::Result<()> {
+    // The filename database drives exactly the same ranking as the full tree.
+    // Keep the notices and manifests available outside TeX's search paths.
+    for name in [
+        "texmf-dist/ls-R",
+        "packages.lock.json",
+        "font-build.lock.json",
+        "README.Tekai",
+        "LICENSE.TeX-Live",
+    ] {
+        unpack_bundle(member_bytes(Path::new(name))?, staging)?;
+    }
+    Ok(())
+}
+
+/// Copy a single verified member, preserving the timestamp used by TeX.
+/// The paths on disk are never interpreted as archive offsets.
+fn decode_file(bytes: &[u8], name: &Path, file: &mut fs::File) -> io::Result<()> {
+    let mut archive = tar::Archive::new(flate2::bufread::GzDecoder::new(bytes));
+    {
+        let mut entry = archive
+            .entries()?
+            .next()
+            .ok_or_else(|| io::Error::other("empty runtime member"))??;
+        if !entry.header().entry_type().is_file() || entry.path()?.as_ref() != name {
+            return Err(io::Error::other("invalid runtime member"));
+        }
+        let mtime = entry.header().mtime()?.max(1);
+        let size = entry.size();
+        if io::copy(&mut entry, file)? != size {
+            return Err(io::Error::other("short runtime member"));
+        }
+        file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))?;
+    }
+    // Reading the body alone does not check the gzip CRC and length.
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    Ok(())
+}
+
+/// Publish only complete files. Traverse each directory relative to its
+/// already-open parent so a symlink cannot redirect writes out of the tree.
+pub(crate) fn materialize(root: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{linkat, mkdirat, open, openat, unlinkat, AtFlags, Mode, OFlags};
+    use rustix::io::Errno;
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| io::Error::other("input outside bundled tree"))?;
+    if !relative.components().all(|p| matches!(p, Component::Normal(_))) {
+        return Err(io::Error::other("invalid bundled input path"));
+    }
+    let name = Path::new("texmf-dist").join(relative);
+    let bytes = member_bytes(&name)?;
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut parent = open(root, directory, Mode::empty())?;
+    for part in relative.parent().unwrap().iter() {
+        parent = match openat(&parent, part, directory, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
+                match mkdirat(&parent, part, Mode::RWXU) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                openat(&parent, part, directory, Mode::empty())?
+            }
+            Err(e) => return Err(e.into()),
+        };
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let create = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let leaf = relative.file_name().unwrap();
+    for attempt in 0..100 {
+        let tmp = format!(".input-{}-{nonce}-{attempt}", std::process::id());
+        let tmp = tmp.as_str();
+        let fd = match openat(&parent, tmp, create, Mode::from_raw_mode(0o644)) {
+            Ok(fd) => fd,
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let result = decode_file(bytes, &name, &mut fs::File::from(fd)).and_then(|()| {
+            match linkat(&parent, tmp, &parent, leaf, AtFlags::empty()) {
+                Ok(()) => Ok(()),
+                Err(Errno::EXIST) if fs::symlink_metadata(path)?.is_file() => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        });
+        let cleanup = unlinkat(&parent, tmp, AtFlags::empty());
+        result?;
+        cleanup?;
+        return Ok(());
+    }
+    Err(io::Error::other("cannot reserve a TeX input staging file"))
+}
+
+fn install_bundle(cache: &Path, indexed: bool) -> io::Result<PathBuf> {
     let cache = crate::working_directory::resolve(cache)?;
     fs::create_dir_all(&cache)?;
     // Absolute paths keep lookups valid after a child changes its working dir.
     let cache = cache.canonicalize()?;
-    let destination = cache.join(format!("texmf-{}", BUNDLE_ID.trim()));
+    let name = format!("texmf-{}", BUNDLE_ID.trim());
+    let cache = if indexed {
+        let full = cache.join(&name);
+        if bundle_is_complete(&full) {
+            return Ok(full.join("texmf-dist"));
+        }
+        let version = cache.join(INDEXED);
+        private_directory(&version)?;
+        version
+    } else {
+        cache
+    };
+    let destination = cache.join(name);
     if bundle_is_complete(&destination) {
         return Ok(destination.join("texmf-dist"));
     }
@@ -137,11 +282,12 @@ fn install_bundle(cache: &Path) -> io::Result<PathBuf> {
     let staging = cache.join(format!(".texmf-{}-{nonce}", std::process::id()));
     fs::create_dir(&staging)?;
     let result = (|| {
-        unpack_runtime(
-            crate::embedded::texmf_bytes(),
-            crate::embedded::font_outlines_bytes(),
-            &staging,
-        )?;
+        if indexed {
+            install_index(&staging)?;
+        } else {
+            let [core, fonts] = crate::embedded::packs();
+            unpack_runtime(core.tar_gz, fonts.tar_gz, &staging)?;
+        }
         fs::write(staging.join(".complete"), BUNDLE_ID)?;
         match fs::rename(&staging, &destination) {
             Ok(()) => {}
@@ -185,7 +331,7 @@ fn unpack_runtime(core: &[u8], fonts: &[u8], staging: &Path) -> io::Result<()> {
 }
 
 fn unpack_bundle(bytes: &[u8], destination: &Path) -> io::Result<()> {
-    let decoder = flate2::bufread::GzDecoder::new(bytes);
+    let decoder = flate2::bufread::MultiGzDecoder::new(bytes);
     // Tar reads headers and padding in tiny pieces. Buffer decoded bytes so
     // these reads do not each re-enter the inflater. Keep the outer reader
     // through the final drain, including buffered bytes and gzip validation.
@@ -218,7 +364,7 @@ pub(crate) fn installed_bundle_root() -> Option<PathBuf> {
     // policy owners consistent even if preparation occurred outside a scope.
     ACTIVE
         .with(|active| active.get().is_some())
-        .then(texmf_root)?
+        .then(input_root)?
         .ok()
 }
 
@@ -319,7 +465,7 @@ mod tests {
         first.root.replace(Some(Ok(first_path.clone())));
         second.root.replace(Some(Ok(second_path.clone())));
         let owned = RuntimeSession::scope(first.as_mut(), || {
-            assert_eq!(texmf_root().unwrap(), first_path);
+            assert_eq!(input_root().unwrap(), first_path);
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 RuntimeSession::scope(second.as_mut(), || {
                     assert_eq!(installed_bundle_root(), Some(second_path.clone()));
@@ -328,7 +474,7 @@ mod tests {
             }));
             assert!(outcome.is_err());
             assert_eq!(installed_bundle_root(), Some(first_path.clone()));
-            texmf_root().unwrap()
+            input_root().unwrap()
         });
         assert!(ACTIVE.with(Cell::get).is_none());
         drop(first);
@@ -430,6 +576,47 @@ mod tests {
         }
         assert!(unpack_bundle(&bytes[..bytes.len() - 1], &root).is_err());
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn indexed_install_publishes_only_requested_inputs() {
+        let cache = UnpackFixture::new();
+        let root = install_bundle(&cache.0, true).unwrap();
+        assert!(is_indexed(&root));
+        assert!(root.join("ls-R").is_file());
+        let article = root.join("tex/latex/base/article.cls");
+        let font = root.join("fonts/tfm/public/cm/cmr10.tfm");
+        assert!(!article.exists());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| materialize(&root, &article).unwrap());
+            }
+        });
+        assert!(!font.exists());
+        let body = fs::read_to_string(&article).unwrap();
+        assert!(body.contains("ProvidesClass"));
+        assert!(materialize(&root, &root.join("../escape")).is_err());
+        assert!(materialize(&root, &cache.0.join("escape")).is_err());
+        assert!(materialize(&root, &root.join("tex/unknown.sty")).is_err());
+        assert!(fs::read_dir(article.parent().unwrap())
+            .unwrap()
+            .all(|entry| entry.unwrap().path() == article));
+    }
+
+    #[test]
+    fn indexed_install_rejects_redirected_directories_and_bad_members() {
+        use std::os::unix::fs::symlink;
+        let cache = UnpackFixture::new();
+        let other = UnpackFixture::new();
+        let root = install_bundle(&cache.0, true).unwrap();
+        symlink(&other.0, root.join("tex")).unwrap();
+        let article = Path::new("texmf-dist/tex/latex/base/article.cls");
+        assert!(materialize(&root, &root.join("tex/latex/base/article.cls")).is_err());
+        assert_eq!(fs::read_dir(&other.0).unwrap().count(), 0);
+        let mut file = fs::File::create(other.0.join("out")).unwrap();
+        let bytes = member_bytes(article).unwrap();
+        assert!(decode_file(&bytes[..bytes.len() - 1], article, &mut file).is_err());
+        assert!(decode_file(bytes, Path::new("wrong"), &mut file).is_err());
     }
 
     #[test]

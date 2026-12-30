@@ -172,7 +172,7 @@ fn run_embedded_engine_worker() -> Result<()> {
     let preparation_started = (std::env::var_os(tekai_engine::engine_profile::ENV).as_deref()
         == Some(OsStr::new("1")))
     .then(std::time::Instant::now);
-    tekai_engine::runtime::texmf_root().context("failed to prepare bundled TeX data")?;
+    tekai_engine::runtime::input_root().context("failed to prepare bundled TeX data")?;
     let mut args = Vec::new();
     args.push(b"pdflatex".to_vec());
     for arg in std::env::args_os().skip(2) {

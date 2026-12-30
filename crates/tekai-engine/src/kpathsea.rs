@@ -154,6 +154,7 @@ const NO_FILE_INDEX: u32 = u32::MAX;
 
 #[derive(Default)]
 struct FileIndex {
+    indexed_root: Option<PathBuf>,
     by_name: HashMap<Box<str>, FileIndexEntry>,
     directories: Vec<PathBuf>,
     files: Vec<IndexedFile>,
@@ -474,22 +475,16 @@ fn build_format_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn file_index(state: &mut IndexState) -> &FileIndex {
-    state.index.get_or_insert_with(|| {
-        let mut index = FileIndex::default();
-        if let Ok(root) = crate::runtime::texmf_root() {
-            parse_ls_r(&root, &mut index);
-        }
-        index
-    })
-}
-
-fn parse_ls_r(root: &Path, index: &mut FileIndex) {
-    let Ok(text) = std::fs::read_to_string(root.join("ls-R")) else {
-        return;
-    };
+fn load_index() -> io::Result<FileIndex> {
+    let root = crate::runtime::input_root()?;
+    let text = std::fs::read_to_string(root.join("ls-R"))?;
+    let mut index = FileIndex::default();
     index.reserve_for_database(text.len());
-    parse_ls_r_text(root, &text, index);
+    parse_ls_r_text(&root, &text, &mut index);
+    if crate::runtime::is_indexed(&root) {
+        index.indexed_root = Some(root);
+    }
+    Ok(index)
 }
 
 fn parse_ls_r_text(root: &Path, text: &str, index: &mut FileIndex) {
@@ -513,40 +508,30 @@ fn is_runtime_ls_r_dir(dir: &str) -> bool {
     !dir.split('/').any(|part| part == "doc" || part == "source")
 }
 
-fn find_in_index(candidate: &str, format: c_uint) -> Option<PathBuf> {
-    // The immutable filename index already provides constant-time misses.
-    // Memoizing every requested name retained arbitrary document strings.
-    find_in_index_uncached(candidate, format)
-}
-
-fn find_in_index_uncached(candidate: &str, format: c_uint) -> Option<PathBuf> {
+fn find_in_index(candidate: &str, format: c_uint) -> io::Result<Option<PathBuf>> {
     with_index(|state| {
-        file_index(state);
+        if state.index.is_none() {
+            state.index = Some(load_index()?);
+        }
         let index = state.index.as_ref().unwrap();
         let readable = &mut state.readable;
         let key = basename(candidate);
-        if candidate == key {
-            return best_index_match(index.paths_for(key), format, readable);
+        let selected = index
+            .paths_for(key)
+            .filter(|path| candidate == key || path.ends_with(candidate))
+            .filter(|path| index_path_is_runtime(path, format))
+            .filter(|path| index.indexed_root.is_some() || indexed_path_is_readable(path, readable))
+            .min_by_key(|path| index_path_rank(path, format));
+        // Resolve precedence before doing I/O. A write or decode failure must
+        // not silently select a lower-priority package or look like a miss.
+        if let (Some(root), Some(path)) = (&index.indexed_root, &selected) {
+            if !indexed_path_is_readable(path, readable) {
+                crate::runtime::materialize(root, path)?;
+                readable.insert(path.clone(), true);
+            }
         }
-        best_index_match(
-            index
-                .paths_for(key)
-                .filter(|path| path.ends_with(candidate)),
-            format,
-            readable,
-        )
+        Ok(selected)
     })
-}
-
-fn best_index_match(
-    matches: impl Iterator<Item = PathBuf>,
-    format: c_uint,
-    readable: &mut HashMap<PathBuf, bool>,
-) -> Option<PathBuf> {
-    matches
-        .filter(|path| index_path_is_runtime(path, format))
-        .filter(|path| indexed_path_is_readable(path, readable))
-        .min_by_key(|path| index_path_rank(path, format))
 }
 
 fn index_path_is_runtime(path: &Path, format: c_uint) -> bool {
@@ -693,7 +678,17 @@ fn find_file_path(name: &str, format: c_uint) -> Option<PathBuf> {
 
     let base = crate::working_directory::current().ok()?;
     with_candidate_names(name, format, |candidate| {
-        search_input(&base, candidate, format, search_paths(format)).map(|found| found.path)
+        match search_input(&base, candidate, format, search_paths(format)) {
+            Ok(found) => found.map(|found| found.path),
+            Err(error) => {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "tekai: cannot load input {candidate:?}: {error}"
+                );
+                crate::termination::exit(1);
+            }
+        }
     })
 }
 
@@ -748,18 +743,21 @@ fn search_input(
     candidate: &str,
     format: c_uint,
     paths: Vec<crate::search::SearchPath>,
-) -> Option<InputLocation> {
-    paths.into_iter().find_map(|entry| {
+) -> io::Result<Option<InputLocation>> {
+    for entry in paths {
         let found = if entry.bundled {
-            find_in_index(candidate, format)
+            find_in_index(candidate, format)?
         } else {
             crate::lookup::find_search_path(base, candidate, &entry)
         };
-        found.map(|path| InputLocation {
-            path,
-            source: entry.source,
-        })
-    })
+        if let Some(path) = found {
+            return Ok(Some(InputLocation {
+                path,
+                source: entry.source,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn input_format(extension: &str) -> c_uint {
@@ -837,7 +835,7 @@ fn locate_in_session(
     extension: &str,
 ) -> io::Result<Option<InputLocation>> {
     let doc_dir = crate::working_directory::resolve(doc_dir)?;
-    crate::runtime::texmf_root()?;
+    crate::runtime::input_root()?;
     let requested = Path::new(candidate);
     if requested.is_absolute() || candidate.starts_with("./") || candidate.starts_with("../") {
         let path = doc_dir.join(requested);
@@ -846,12 +844,12 @@ fn locate_in_session(
             source: "direct",
         }));
     }
-    Ok(search_input(
+    search_input(
         &doc_dir,
         candidate,
         input_format(extension),
         input_search_paths(extension),
-    ))
+    )
 }
 
 pub(crate) unsafe fn kpse_set_program_name(argv0: const_string, progname: const_string) {
@@ -1399,30 +1397,31 @@ mod tests {
             std::fs::write(root.join("tex/latex/test/same.sty"), "test").unwrap();
             root.join("tex/latex/test/same.sty").canonicalize().unwrap()
         };
+        let same = || find_in_index("same.sty", KPSE_TEX_FORMAT).unwrap();
         let a = prepare(&cache_a);
         let b = prepare(&cache_b);
         let mut environment = crate::environment::EnvironmentSession::new().unwrap();
         crate::environment::EnvironmentSession::scope(environment.as_mut(), || {
             crate::environment::set(OsStr::new("TEKAI_ENGINE_CACHE"), cache_a.as_os_str()).unwrap();
             crate::lookup::with_lookup_policy(Vec::new(), || {
-                assert_eq!(find_in_index("same.sty", KPSE_TEX_FORMAT), Some(a.clone()));
+                assert_eq!(same(), Some(a.clone()));
                 with_index(|state| assert_eq!(state.readable.len(), 1));
                 crate::environment::set(OsStr::new("TEKAI_ENGINE_CACHE"), cache_b.as_os_str())
                     .unwrap();
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     crate::lookup::with_lookup_policy(Vec::new(), || {
-                        assert_eq!(find_in_index("same.sty", KPSE_TEX_FORMAT), Some(b.clone()));
-                        assert_eq!(find_in_index("same.sty", KPSE_TEX_FORMAT), Some(b.clone()));
+                        assert_eq!(same(), Some(b.clone()));
+                        assert_eq!(same(), Some(b.clone()));
                         with_index(|state| assert_eq!(state.readable.len(), 1));
                         panic!("partial nested preflight");
                     });
                 }));
                 assert!(outcome.is_err());
-                assert_eq!(find_in_index("same.sty", KPSE_TEX_FORMAT), Some(a.clone()));
+                assert_eq!(same(), Some(a.clone()));
             });
             assert!(ACTIVE_INDEX.with(Cell::get).is_none());
             crate::lookup::with_lookup_policy(Vec::new(), || {
-                assert_eq!(find_in_index("same.sty", KPSE_TEX_FORMAT), Some(b.clone()));
+                assert_eq!(same(), Some(b.clone()));
             });
         })
         .unwrap();

@@ -475,7 +475,7 @@ impl BuildGeneration {
 }
 
 fn generated_lookup_roots(doc_dir: &Path, out_dir: &Path, main: &Path) -> Result<Vec<PathBuf>> {
-    let bundle = tekai_engine::runtime::texmf_root()?;
+    let bundle = tekai_engine::runtime::input_root()?;
     let mut roots = [
         Some(out_dir.to_path_buf()),
         Some(build_ownership_directory()?),
@@ -4069,7 +4069,7 @@ fn source_seed_dependency_is_recursable(
 ) -> bool {
     // The runtime cache may live inside the project. Its packages are build
     // inputs, never project sources to lint or rewrite with check --fix.
-    if tekai_engine::runtime::texmf_root().is_ok_and(|root| path.starts_with(root)) {
+    if tekai_engine::runtime::input_root().is_ok_and(|root| path.starts_with(root)) {
         return false;
     }
     path_extension_is_any(
