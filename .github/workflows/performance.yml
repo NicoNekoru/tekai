@@ -213,6 +213,51 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  clean-paper-profile:
+    if: github.event_name == 'pull_request'
+    name: Count TeX operations on LeJEPA
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Instrument a separate build for operation counts only
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path('crates/tekai-engine/src')
+          lib = root / 'lib.rs'
+          lib.write_text(lib.read_text()+'''
+          thread_local! { static COUNTS: std::cell::RefCell<[u64; 256]> = const { std::cell::RefCell::new([0;256]) }; }
+          fn count(i: usize) { COUNTS.with(|v| v.borrow_mut()[i] += 1); }
+          pub fn show_counts() { COUNTS.with(|v| eprintln!("COUNTS {:?}",v.borrow())); }
+          ''')
+          main = Path('src/main.rs')
+          main.write_text(main.read_text().replace('let completion = result.context(', 'tekai_engine::show_counts(); let completion = result.context('))
+          source = root / 'generated/pdftex0.rs'
+          s = source.read_text()
+          for i, name in enumerate(('getnext_with_state','getnext_full','getavail_with_state','macrocall_with_state','zbegintokenlist_with_state','endtokenlist_with_state','expand_with_state','zidlookup','backinput_with_state','zflushlist_with_state','gettoken_with_state','getxtoken_with_state','endname','zgetnode','maincontrol')):
+              pos = s.index('{',s.index('unsafe fn '+name+'(')) + 1
+              s = s[:pos] + f' crate::count({i}); ' + s[pos:]
+              print(i,name)
+          s = s.replace('let command = (*meaning).hh.u.B0 as eightbits;', 'let command = (*meaning).hh.u.B0 as eightbits; crate::count(64 + usize::from(command.min(190)));',1)
+          s = s.replace('let command = (token / 256) as eightbits;', 'let command = (token / 256) as eightbits; crate::count(32 + usize::from(command.min(15)));',1)
+          s = s.replace('if (*mem.offset(r as isize)).hh.v.LH != 3584 as ::core::ffi::c_int {', 'if (*mem.offset(r as isize)).hh.v.LH != 3584 as ::core::ffi::c_int { crate::count(15);',1)
+          source.write_text(s)
+          PY
+          cargo build --locked --release --bin tekai --no-default-features
+          work="$(mktemp -d)"
+          export TEKAI_TEXMF_MODE=bundled TEKAI_ENGINE_CACHE="$work/engine"
+          export TEKAI_FORMAT_CACHE="$work/fmt" TEKAI_BIBTEX_CACHE="$work/bib" TEKAI_AUX_CACHE="$work/aux"
+          target/release/tekai build examples/arXiv-2511.08544v3/main.tex --out-dir "$work/out" --force 2>&1 | tee "$work/counts.log"
+          grep '^COUNTS' "$work/counts.log"
+
   runtime:
     name: Runtime diagnostics (${{ matrix.os }})
     needs: [runner-tests, revisions]
