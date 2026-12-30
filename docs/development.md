@@ -245,8 +245,11 @@ python3 tools/verify_bundled_papers.py --engine target/release/tekai
 The first command includes both large-paper builds with an empty `PATH`.
 CI runs it before installing optional compatibility tools. The second command
 uses Poppler and a small, checksum-pinned upstream pdfTeX reference extracted
-temporarily. It compares all pages with the same bundled format, packages,
-fonts, and auxiliary files. These are verification tools, not CLI dependencies.
+temporarily. The verifier checks the digest of both original TeX archives
+and unpacks a complete, independent tree for pdfTeX. It compares all pages
+with the same bundled format, packages, fonts, and auxiliary files.
+`reference_single_pass_ms` covers one upstream invocation with the paper's
+auxiliaries prepared. Use the clean-paper benchmark for full build timing.
 See [`runtime/README.md`](../runtime/README.md) for rebuilding the data and
 matching format without MacTeX.
 
@@ -294,6 +297,24 @@ whole-preview fallback.
 Performance changes are accepted only with the relevant correctness gate. In
 particular, final-build optimizations require rendered parity, and watch changes
 must preserve dependency filtering and structural fallbacks.
+
+### Bundled file lookup
+
+The engine build script splits each pinned USTAR archive into independent
+gzip members. A sorted directory at the end of the embedded data maps
+relative paths to compressed ranges. Tests compare the entire decoded
+stream against the checked-in tar data, including headers and padding.
+This moves compression to the Rust build and adds per-member overhead to
+the executable.
+
+`runtime::input_root()` prefers an existing full installation. Otherwise
+it prepares `indexed-v1/texmf-<bundle-id>` with the filename database and
+notices. Its completion marker covers the index. After lookup chooses a
+file, Tekai validates the member before linking it into the tree. A
+receipt ties first publication to the exact path, device, inode and change
+time so generation checks can distinguish extraction from source edits.
+`runtime::texmf_root()` still requests the full distribution, including
+source and documentation. The two installations use distinct directories.
 
 ### Uncached 50-page paper
 

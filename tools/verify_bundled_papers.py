@@ -22,6 +22,7 @@ import signal
 import subprocess
 import tarfile
 import tempfile
+import time
 
 import bundle_tex_runtime as bundle
 from owned_process import OwnedProcess
@@ -235,8 +236,12 @@ def _main():
                 "ENCFONTS": f"{tree}/fonts/enc//", "TEXFONTMAPS": f"{tree}/fonts/map//",
                 "PKFONTS": f"{tree}/fonts/pk//", "MKTEXPK": "0", "MKTEXTFM": "0", "MKTEXFMT": "0",
             }
+            # A single upstream pass with prepared auxiliaries is context only.
+            # The clean-paper benchmark times complete, converged CLI builds.
+            started = time.monotonic()
             run([engine, "-fmt=pdflatex", "-no-shell-escape", "-interaction=nonstopmode",
                      "-halt-on-error", f"-output-directory={reference}", "main.tex"], cwd=source, env=env)
+            reference_pass_ms = (time.monotonic() - started) * 1000
             left, right = candidate / "main.pdf", reference / "main.pdf"
             info = run([poppler["pdfinfo"], left]).decode()
             text = run([poppler["pdftotext"], left, "-"])
@@ -254,6 +259,7 @@ def _main():
                 references = sorted(rendered.glob("reference-*.ppm"))
                 changed = [index + 1 for index, (a, b) in enumerate(zip(pages, references)) if a.read_bytes() != b.read_bytes()]
                 result = {"case": case, "pages": len(pages), "reference_pages": len(references),
+                          "reference_single_pass_ms": reference_pass_ms,
                           "changed_pages": changed, "text_matches": text_matches, "pdfinfo": info,
                           "pdffonts": run([poppler["pdffonts"], left]).decode()}
             report["cases"].append(result)

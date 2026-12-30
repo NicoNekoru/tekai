@@ -16035,11 +16035,8 @@ unsafe fn macrocall_with_state(
                 if s == r && s != -268435455 {
                     let delimiter = (*mem.offset(r as isize)).hh.v.LH;
                     if !(3328..=3584).contains(&delimiter) {
-                        let (tail, copied) = collect_argument_run(
-                            __tekai_state_generated_pdftexextra,
-                            p,
-                            delimiter,
-                        );
+                        let (tail, copied) =
+                            collect_argument_run(__tekai_state_generated_pdftexextra, p, delimiter);
                         p = tail;
                         m += copied;
                     }
