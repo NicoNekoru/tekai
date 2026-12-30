@@ -173,6 +173,11 @@ every pass gets at most three extra passes for this.
 If TeX stops inside the job's own aux, contents or outline file, that file no
 longer fits the document. The runner removes those files and starts over once.
 
+Published sources often come with a finished bibliography and no database. If a
+database is missing and the source has a matching `.bbl` file, Tekai uses that file
+and says so. The database takes over as soon as it exists. A `.bbl` file made by
+Biber works only with the biblatex version it was made for.
+
 If `--max-runs` is exhausted, it returns an error and does not publish a
 successful cache state.
 

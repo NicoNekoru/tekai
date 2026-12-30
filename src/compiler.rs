@@ -1854,6 +1854,7 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
     let mut last_generated_outputs: Option<Vec<GeneratedOutputFingerprint>> = None;
     let mut stale_feedback_reruns = 0_usize;
     let mut leftovers_discarded = false;
+    let mut shipped_bibliography_refused = false;
     let mut stable_full_layout_no_pdf_rerun_passes = 0_usize;
     let mut stable_standard_file_churn_no_pdf_rerun_passes = 0_usize;
     let mut accept_stale_final_pdf_after_draft = restored_aux_cache_accepts_stale_final_pdf;
@@ -2215,7 +2216,19 @@ fn direct_build(options: &BuildOptions) -> Result<BuildReport> {
                 false
             };
 
-        let rerun_reasons = tex_rerun_reasons(&out_dir.join(format!("{job_name}.log")))?;
+        let mut rerun_reasons = tex_rerun_reasons(&out_dir.join(format!("{job_name}.log")))?;
+        if rerun_reasons.iter().any(|reason| reason == BIBER_REQUESTED)
+            && uses_shipped_biber_bibliography(&doc_dir, &out_dir, &job_name)?
+        {
+            // Biber has nothing to read, so no further pass can grant this.
+            rerun_reasons.retain(|reason| reason != BIBER_REQUESTED);
+            if !options.quiet && !shipped_bibliography_refused {
+                eprintln!(
+                    "warning: biblatex cannot use the {job_name}.bbl that came with the source; citations stay unresolved without its database"
+                );
+            }
+            shipped_bibliography_refused = true;
+        }
         let needs_rerun = !rerun_reasons.is_empty();
         let standard_rerun_outputs_changed = standard_rerun_outputs_before
             .map(|before| standard_rerun_output_snapshot(&out_dir).map(|after| before != after))
@@ -6992,6 +7005,20 @@ fn run_bibtex_job_if_stale(
     }
 
     let signature = bibtex_aux_signature_from_source(&source, job, doc_dir);
+    if let Some(shipped) = shipped_bibliography(doc_dir, out_dir, &job.bbl_path) {
+        let missing = missing_bibtex_databases(&source, doc_dir, out_dir)?;
+        if !missing.is_empty() {
+            let changed = use_shipped_bibliography(
+                &shipped,
+                &job.bbl_path,
+                &job.state_path,
+                &missing,
+                options,
+            )?;
+            write_bibtex_state_from_source(job, &signature, &source, doc_dir, out_dir)?;
+            return Ok(changed);
+        }
+    }
     let session_key = bibtex_session_key(job, &signature);
 
     if job.bbl_path.exists() && aux_session_cache.bibtex_job_is_fresh(&session_key) {
@@ -7010,11 +7037,102 @@ fn run_bibtex_job_if_stale(
         return Ok(false);
     }
 
-    run_bibtex(doc_dir, out_dir, job, options)?;
+    run_bibtex(doc_dir, out_dir, job, options)
+        .inspect_err(|_| discard_failed_bibliography(doc_dir, out_dir, &job.bbl_path))?;
     write_bibtex_state_from_source(job, &signature, &source, doc_dir, out_dir)?;
     save_global_bibtex_cache(doc_dir, out_dir, job, &signature, &source)?;
     aux_session_cache.mark_bibtex_job_fresh(session_key);
     Ok(true)
+}
+
+/// A finished bibliography that came with the source. Authors often publish it
+/// without the database, as arXiv asks them to.
+fn shipped_bibliography(doc_dir: &Path, out_dir: &Path, bbl_path: &Path) -> Option<PathBuf> {
+    let shipped = doc_dir.join(bbl_path.strip_prefix(out_dir).ok()?);
+    shipped.is_file().then_some(shipped)
+}
+
+/// The tool writes its result as it goes. The next build would stop in the part
+/// it got to, before it could run the tool again. A file beside the source may
+/// be the author's and stays.
+fn discard_failed_bibliography(doc_dir: &Path, out_dir: &Path, bbl_path: &Path) {
+    if !same_existing_path(doc_dir, out_dir) {
+        let _ = fs::remove_file(bbl_path);
+    }
+}
+
+/// Let TeX read the shipped file, since the tool could only fail without its
+/// database. Returns whether an older result had to make way for it.
+fn use_shipped_bibliography(
+    shipped: &Path,
+    bbl_path: &Path,
+    state_path: &Path,
+    missing: &[String],
+    options: &BuildOptions,
+) -> Result<bool> {
+    if !options.quiet && !state_path.exists() {
+        eprintln!(
+            "note: {} not found; using the bibliography in {}",
+            missing.join(", "),
+            shipped.display()
+        );
+    }
+    // TeX looks in the output directory first.
+    let hidden = bbl_path.exists() && !same_existing_path(shipped, bbl_path);
+    if hidden {
+        fs::remove_file(bbl_path)
+            .with_context(|| format!("failed to remove {}", bbl_path.display()))?;
+    }
+    Ok(hidden)
+}
+
+fn bibtex_database_names(aux_source: &str) -> impl Iterator<Item = &str> {
+    aux_source
+        .lines()
+        .filter_map(|line| braced_payload(line, r"\bibdata"))
+        .flat_map(|names| names.split(','))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+fn missing_bibtex_databases(
+    aux_source: &str,
+    doc_dir: &Path,
+    out_dir: &Path,
+) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for name in bibtex_database_names(aux_source) {
+        if resolve_bibtex_database_input(doc_dir, out_dir, name)?.is_none() {
+            missing.push(bibtex_database_file_name(name));
+        }
+    }
+    Ok(missing)
+}
+
+fn uses_shipped_biber_bibliography(doc_dir: &Path, out_dir: &Path, job_name: &str) -> Result<bool> {
+    let bbl_path = out_dir.join(format!("{job_name}.bbl"));
+    if shipped_bibliography(doc_dir, out_dir, &bbl_path).is_none() {
+        return Ok(false);
+    }
+    let Some(bcf_path) = biber_control_file_from_latest_run(doc_dir, out_dir, job_name)? else {
+        return Ok(false);
+    };
+    let bcf_source = fs::read_to_string(&bcf_path)
+        .with_context(|| format!("failed to read biber control file {}", bcf_path.display()))?;
+    Ok(!missing_biber_databases(&bcf_source, doc_dir)?.is_empty())
+}
+
+fn missing_biber_databases(bcf_source: &str, doc_dir: &Path) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for datasource in biber_datasource_specs(bcf_source) {
+        if !datasource.glob
+            && !datasource.name.contains("://")
+            && resolve_biber_datasource_paths(doc_dir, &datasource)?.is_empty()
+        {
+            missing.push(datasource.name);
+        }
+    }
+    Ok(missing)
 }
 
 fn bibtex_session_key(job: &BibtexJob, signature: &str) -> BibtexSessionKey {
@@ -7492,11 +7610,22 @@ fn run_biber_if_stale(
     let bbl_path = out_dir.join(format!("{job_name}.bbl"));
     let state_path = out_dir.join(format!(".tekai-{job_name}.biberstate.toml"));
 
+    if let Some(shipped) = shipped_bibliography(doc_dir, out_dir, &bbl_path) {
+        let missing = missing_biber_databases(&fs::read_to_string(&bcf_path)?, doc_dir)?;
+        if !missing.is_empty() {
+            let changed =
+                use_shipped_bibliography(&shipped, &bbl_path, &state_path, &missing, options)?;
+            write_biber_state(&state_path, &signature, &bbl_path, &bcf_path, doc_dir)?;
+            return Ok(usize::from(changed));
+        }
+    }
+
     if !options.force && bibtex_cache_is_fresh(&state_path, &signature, &bbl_path)? {
         return Ok(0);
     }
 
-    run_biber(doc_dir, out_dir, job_name, options)?;
+    run_biber(doc_dir, out_dir, job_name, options)
+        .inspect_err(|_| discard_failed_bibliography(doc_dir, out_dir, &bbl_path))?;
     write_biber_state(&state_path, &signature, &bbl_path, &bcf_path, doc_dir)?;
     Ok(1)
 }
@@ -11383,23 +11512,21 @@ fn bibtex_inputs_from_aux(
     let mut inputs = Vec::new();
     let mut aliases = HashSet::new();
     let citation_keys = bibtex_citation_keys(source);
-    for line in source.lines() {
-        if let Some(names) = braced_payload(line, r"\bibdata") {
-            for name in names
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                if let Some(path) = resolve_bibtex_database_input(doc_dir, out_dir, name)? {
-                    append_input_alias_dependencies(&mut inputs, &path, &mut aliases)?;
-                    if let Some(fingerprint) =
-                        fingerprint_bibtex_database_reusing(&path, Some(previous), &citation_keys)?
-                    {
-                        inputs.push(fingerprint);
-                    }
-                }
-            }
+    for name in bibtex_database_names(source) {
+        let Some(path) = resolve_bibtex_database_input(doc_dir, out_dir, name)? else {
+            // The result stands in for this file only until it exists.
+            let expected = doc_dir.join(bibtex_database_file_name(name));
+            inputs.push(lookup_absence_fingerprint(&expected, true));
+            continue;
+        };
+        append_input_alias_dependencies(&mut inputs, &path, &mut aliases)?;
+        if let Some(fingerprint) =
+            fingerprint_bibtex_database_reusing(&path, Some(previous), &citation_keys)?
+        {
+            inputs.push(fingerprint);
         }
+    }
+    for line in source.lines() {
         if let Some(name) = braced_payload(line, r"\bibstyle") {
             let name = name.trim();
             if !name.is_empty()
@@ -11665,16 +11792,20 @@ fn ascii_bytes_contains_case_insensitive(bytes: &[u8], needle: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
+fn bibtex_database_file_name(name: &str) -> String {
+    if Path::new(name).extension().is_some() {
+        name.to_string()
+    } else {
+        format!("{name}.bib")
+    }
+}
+
 fn resolve_bibtex_database_input(
     doc_dir: &Path,
     out_dir: &Path,
     name: &str,
 ) -> Result<Option<PathBuf>> {
-    let candidate = if Path::new(name).extension().is_some() {
-        name.to_string()
-    } else {
-        format!("{name}.bib")
-    };
+    let candidate = bibtex_database_file_name(name);
     let out_candidate = out_dir.join(&candidate);
     if out_candidate.exists() {
         return Ok(Some(out_candidate));
@@ -11699,6 +11830,10 @@ fn biber_inputs_from_bcf(
             continue;
         }
         let paths = resolve_biber_datasource_paths(doc_dir, &datasource)?;
+        if paths.is_empty() && !datasource.glob {
+            let expected = doc_dir.join(&datasource.name);
+            inputs.push(lookup_absence_fingerprint(&expected, true));
+        }
         if datasource.glob {
             inputs.push(fingerprint_biber_glob_matches(
                 doc_dir,
@@ -12081,6 +12216,10 @@ fn resolve_kpathsea_input(doc_dir: &Path, name: &str, extension: &str) -> Result
     Ok(resolved)
 }
 
+/// biblatex's request for a new bibliography, which ends in "rerun LaTeX
+/// afterwards". Its plain "rerun LaTeX" asks only for another pass.
+const BIBER_REQUESTED: &str = "biber-requested";
+
 fn tex_rerun_reasons(log_path: &Path) -> Result<Vec<String>> {
     let bytes = fs::read(log_path)
         .with_context(|| format!("failed to read TeX log {}", log_path.display()))?;
@@ -12103,6 +12242,9 @@ fn line_requests_tex_rerun(line: &str) -> bool {
 }
 
 fn line_tex_rerun_reason(line: &str) -> Option<&'static str> {
+    if line.starts_with("(biblatex)") && line.contains("and rerun LaTeX afterwards") {
+        return Some(BIBER_REQUESTED);
+    }
     if line.contains("Rerun to get") || line.contains("rerun to get") {
         return Some("rerun-to-get-cross-references");
     }
@@ -18170,6 +18312,33 @@ mod tests {
     }
 
     #[test]
+    fn a_shipped_biblatex_bibliography_ends_the_wait_for_biber() {
+        let root = unique_temp_dir("tekai-shipped-biblatex");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            out_dir.join("main.bcf"),
+            "<bcf:datasource type=\"file\" datatype=\"bibtex\">refs.bib</bcf:datasource>\n",
+        )
+        .unwrap();
+        let shipped = || uses_shipped_biber_bibliography(&root, &out_dir, "main").unwrap();
+        assert!(!shipped());
+        fs::write(root.join("main.bbl"), "% shipped\n").unwrap();
+        assert!(shipped());
+        // A leftover from Biber must not hide the shipped file from TeX.
+        fs::write(out_dir.join("main.bbl"), "% older\n").unwrap();
+        let options = BuildOptions::for_main(root.join("main.tex"));
+        assert_eq!(
+            run_biber_if_stale(&root, &out_dir, "main", &options).unwrap(),
+            1
+        );
+        assert!(!out_dir.join("main.bbl").exists());
+        fs::write(root.join("refs.bib"), "@book{a,title={A}}\n").unwrap();
+        assert!(!shipped());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn rerun_detector_handles_common_package_spellings() {
         for (line, reason) in [
             (
@@ -18183,6 +18352,10 @@ mod tests {
             (
                 "Package biblatex Warning: Please rerun LaTeX.",
                 "rerun-latex",
+            ),
+            (
+                "(biblatex)                and rerun LaTeX afterwards.",
+                BIBER_REQUESTED,
             ),
             (
                 "Package rerunfilecheck Warning: File `main.out' has changed.",

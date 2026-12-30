@@ -27,7 +27,10 @@ versioning.
   file. Renaming a macro used in a heading, or interrupting a build, no longer
   blocks every later build until the output folder is deleted.
 - Draw picture placeholders in fast previews in light gray instead of black.
-- Stop `watch` on Linux from taking its own reading of a source for an edit.
+- Build sources that ship a finished `.bbl` file without its database, as arXiv
+  papers often do. Remove the partial result of a failed bibliography run.
+- Keep every save in `watch` on macOS. Adding folders to watch after a build
+  restarted the event stream and could lose a save made just then.
 - Nearly halve the filesystem checks in a cached build of a large paper. Stop
   hashing unchanged files on every cached build after a branch switch or `touch`.
 - Fix `--precompile-preamble` builds that failed with "inputs or search

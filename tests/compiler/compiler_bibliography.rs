@@ -939,3 +939,58 @@ impl Drop for EnvVarGuard {
         }
     }
 }
+
+/// Papers are often published with their finished bibliography and without its
+/// database. The shipped file counts until the database exists.
+#[test]
+fn a_shipped_bibliography_stands_in_for_a_missing_database() {
+    let _test_guard = super::lock();
+    let _environment = super::compiler_cache::bundled_environment();
+    let root = unique_temp_dir("tekai-shipped-bibliography");
+    let (main, out_dir) = (root.join("main.tex"), root.join("out"));
+    let _cache = EnvVarGuard::set("TEKAI_BIBTEX_CACHE", root.join("bibliographies").into());
+    fs::write(
+        &main,
+        "\\documentclass{article}\n\\begin{document}\nSee \\cite{knuth1984}.\n\
+         \\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n",
+    )
+    .unwrap();
+    let options = BuildOptions {
+        engine: Engine::PdfLatex,
+        out_dir: out_dir.clone(),
+        ..BuildOptions::for_main(main)
+    };
+    let typeset_from = |path: &Path| {
+        build_dependency_paths(&options)
+            .unwrap()
+            .iter()
+            .any(|input| input.canonicalize().ok() == path.canonicalize().ok())
+    };
+
+    let error = build(&options).expect_err("nothing provides the bibliography");
+    assert!(format!("{error:#}").contains("BibTeX"), "{error:#}");
+    assert!(!out_dir.join("main.bbl").exists(), "half a result is worse");
+
+    let shipped = root.join("main.bbl");
+    fs::write(
+        &shipped,
+        "\\begin{thebibliography}{1}\n\\bibitem{knuth1984}Shipped.\n\\end{thebibliography}\n",
+    )
+    .unwrap();
+    let report = build(&options).unwrap();
+    assert!(!report.skipped);
+    assert!(typeset_from(&shipped));
+    assert!(!out_dir.join("main.bbl").exists());
+    assert!(build(&options).unwrap().skipped);
+
+    fs::write(root.join("refs.bib"), REFS_BIB).unwrap();
+    let report = build(&options).unwrap();
+    assert_eq!(report.bibliography_runs, 1, "{report:#?}");
+    let made = fs::read_to_string(out_dir.join("main.bbl")).unwrap();
+    assert!(made.contains("Addison-Wesley"), "{made}");
+
+    fs::remove_file(root.join("refs.bib")).unwrap();
+    build(&options).unwrap();
+    assert!(typeset_from(&shipped));
+    let _ = fs::remove_dir_all(root);
+}
