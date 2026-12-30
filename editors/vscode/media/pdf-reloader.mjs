@@ -5,17 +5,18 @@ export function createPdfReloader({ load, commit, onError }) {
   let current;
   let requested = 0;
   let sequence = Promise.resolve();
-  return (url) => {
+  // `commit` also receives the request, which can say how to present it.
+  return (request) => {
     const version = ++requested;
     sequence = sequence.then(async () => {
       if (version !== requested) { return; }
       let candidate;
       try {
-        candidate = await load(url);
+        candidate = await load(request);
         const pdf = await candidate.promise;
         await pdf.getPage(1);
         if (version !== requested) { await candidate.destroy(); return; }
-        await commit(pdf);
+        await commit(pdf, request);
         const previous = current;
         current = candidate;
         candidate = undefined;

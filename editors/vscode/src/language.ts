@@ -3,17 +3,18 @@ import * as vscode from "vscode";
 import { indexProject } from "./project";
 import { completionContext, ProjectIndex, stripComments } from "./tex";
 import { resolveMainDocument } from "./root";
+import { formatEdits, FormatText, isFormattable } from "./format";
 
 export const texSelector: vscode.DocumentSelector = [{ scheme: "file", language: "latex" }, { scheme: "file", language: "tex" }];
 
 // Workshop supplies the richer editor support when present. Do not register two
 // competing sets of completions, definitions, hover cards, snippets, or outlines.
-export function registerLanguageFeatures(extensionUri: vscode.Uri): vscode.Disposable {
+export function registerLanguageFeatures(extensionUri: vscode.Uri, format: FormatText): vscode.Disposable {
   let features: vscode.Disposable | undefined;
   const update = () => {
     const mode = vscode.workspace.getConfiguration("tekai").get<string>("languageFeatures", "auto");
     const enabled = mode === "native" || (mode === "auto" && !vscode.extensions.getExtension("james-yu.latex-workshop"));
-    if (enabled && !features) { features = createLanguageFeatures(extensionUri); }
+    if (enabled && !features) { features = createLanguageFeatures(extensionUri, format); }
     else if (!enabled && features) { features.dispose(); features = undefined; }
   };
   update();
@@ -24,7 +25,12 @@ export function registerLanguageFeatures(extensionUri: vscode.Uri): vscode.Dispo
   );
 }
 
-function createLanguageFeatures(extensionUri: vscode.Uri): vscode.Disposable {
+/** Rules that `tekai format` repairs. The others need a decision by the author. */
+function isSafelyFixable(rule: string): boolean {
+  return rule.startsWith("indent/") || rule === "math/inline-dollar" || rule === "math/display-dollar";
+}
+
+function createLanguageFeatures(extensionUri: vscode.Uri, format: FormatText): vscode.Disposable {
   let generation = 0;
   const cache = new Map<string, { generation: number; result: Promise<ProjectIndex> }>();
   const invalidate = () => { generation++; cache.clear(); };
@@ -96,7 +102,25 @@ function createLanguageFeatures(extensionUri: vscode.Uri): vscode.Disposable {
     const index = await project(document);
     return (context.kind === "citation" ? index.citations : index.labels).find((entry) => entry.key === key);
   }
-  subscriptions.push(vscode.languages.registerCompletionItemProvider(texSelector, provider, "{", ","),
+  subscriptions.push(vscode.languages.registerDocumentFormattingEditProvider(texSelector, {
+      async provideDocumentFormattingEdits(document) {
+        return isFormattable(document) && vscode.workspace.isTrusted ? (await formatEdits(document, format)).edits : [];
+      },
+    }),
+    vscode.languages.registerCodeActionsProvider(texSelector, {
+      // One edit per rule would overlap with its neighbours. Offer the whole
+      // safe set where the user meets a problem that it repairs.
+      provideCodeActions(_document, _range, context) {
+        const fixable = context.diagnostics.filter((item) => item.source === "tekai" && typeof item.code === "string" && isSafelyFixable(item.code));
+        if (!fixable.length) { return; }
+        const action = new vscode.CodeAction("Fix all safe Tekai problems in this file", vscode.CodeActionKind.QuickFix);
+        action.command = { command: "tekai.format", title: action.title };
+        action.diagnostics = fixable;
+        action.isPreferred = true;
+        return [action];
+      },
+    }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
+    vscode.languages.registerCompletionItemProvider(texSelector, provider, "{", ","),
     vscode.languages.registerCompletionItemProvider(texSelector, snippetProvider, "\\"),
     vscode.languages.registerDefinitionProvider(texSelector, {
       async provideDefinition(document, position) {

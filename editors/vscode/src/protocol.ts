@@ -72,6 +72,43 @@ export function parseBuildReport(stdout: string): BuildReport {
   };
 }
 
+export interface FormatReport {
+  formatted: string;
+  fixes: number;
+}
+
+export function parseFormatReport(stdout: string): FormatReport {
+  const value: unknown = JSON.parse(stdout);
+  if (!isObject(value) || typeof value.formatted !== "string") {
+    throw new Error("Tekai returned an invalid format report");
+  }
+  return { formatted: value.formatted, fixes: typeof value.fixes_applied === "number" ? value.fixes_applied : 0 };
+}
+
+/** What the PDF contains after a build that `tekai watch` ran. */
+export type BuildKind = "exact" | "preview" | "fragment" | "prewarm";
+
+export type WatchEvent =
+  | { event: "started"; kind: BuildKind }
+  | { event: "built"; kind: BuildKind; report: BuildReport }
+  | { event: "failed"; kind: BuildKind; superseded: boolean; error: string }
+  | { event: "other" };
+
+/** One line of `tekai watch --report-json`. Newer event types are not errors. */
+export function parseWatchEvent(line: string): WatchEvent {
+  const value: unknown = JSON.parse(line);
+  if (!isObject(value) || typeof value.event !== "string") {
+    throw new Error("Tekai returned an invalid live event");
+  }
+  const kind = value.kind;
+  if (kind !== "exact" && kind !== "preview" && kind !== "fragment" && kind !== "prewarm") { return { event: "other" }; }
+  if (value.event === "build_started") { return { event: "started", kind }; }
+  if (value.event !== "build_finished") { return { event: "other" }; }
+  return value.ok === true
+    ? { event: "built", kind, report: parseBuildReport(line) }
+    : { event: "failed", kind, superseded: value.superseded === true, error: typeof value.error === "string" ? value.error : "Unknown build error" };
+}
+
 export function parseMagicRoot(source: string): string | undefined {
   const match = source
     .split(/\r?\n/, 50)
@@ -81,11 +118,6 @@ export function parseMagicRoot(source: string): string | undefined {
     return undefined;
   }
   return match[1].trim().replace(/^(["'])(.*)\1$/, "$2");
-}
-
-export function parseBuiltPdf(line: string): string | undefined {
-  const match = line.match(/(?:built|cached)\s+(.+\.pdf)\s+in\s+[\d.]+(?:ns|us|µs|ms|s)/i);
-  return match?.[1].trim();
 }
 
 export function absoluteReportedPath(reportedPath: string, cwd: string): string {

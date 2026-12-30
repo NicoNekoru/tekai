@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseBuildReport, parseBuiltPdf, parseLintReport, parseMagicRoot } from "../protocol";
+import { parseBuildReport, parseFormatReport, parseLintReport, parseMagicRoot, parseWatchEvent } from "../protocol";
 
 test("parses Tekai lint diagnostics", () => {
   const report = parseLintReport(JSON.stringify({
@@ -31,7 +31,22 @@ test("finds TeX root magic comments", () => {
   assert.equal(parseMagicRoot("% !TeX root = 'paper.tex'"), "paper.tex");
 });
 
-test("extracts PDFs from watch output", () => {
-  assert.equal(parseBuiltPdf("built /tmp/my paper/build/main.pdf in 12.30ms"), "/tmp/my paper/build/main.pdf");
-  assert.equal(parseBuiltPdf("cached build/main.pdf in 1.2s (inputs unchanged)"), "build/main.pdf");
+test("reads the live event stream", () => {
+  assert.deepEqual(parseWatchEvent('{"event":"build_started","kind":"exact"}'), { event: "started", kind: "exact" });
+  assert.deepEqual(parseWatchEvent('{"event":"build_finished","kind":"fragment","ok":true,"superseded":false,"pdf_path":"/a b/main.pdf","elapsed_ms":8.5,"skipped":false}'),
+    { event: "built", kind: "fragment", report: { pdf_path: "/a b/main.pdf", elapsed_ms: 8.5, skipped: false } });
+  assert.deepEqual(parseWatchEvent('{"event":"build_finished","kind":"exact","ok":false,"superseded":true,"error":"changed"}'),
+    { event: "failed", kind: "exact", superseded: true, error: "changed" });
+});
+
+test("ignores live events from a newer CLI but rejects other output", () => {
+  assert.deepEqual(parseWatchEvent('{"event":"watching","main":"main.tex","root":"."}'), { event: "other" });
+  assert.deepEqual(parseWatchEvent('{"event":"build_finished","kind":"something-new","ok":true}'), { event: "other" });
+  assert.throws(() => parseWatchEvent("built main.pdf in 3ms"));
+  assert.throws(() => parseWatchEvent('{"ok":true}'), /invalid live event/);
+});
+
+test("reads formatted text and rejects a report without it", () => {
+  assert.deepEqual(parseFormatReport('{"formatted":"\\\\(x\\\\)\\n","fixes_applied":2}'), { formatted: "\\(x\\)\n", fixes: 2 });
+  assert.throws(() => parseFormatReport('{"fixes_applied":0}'), /invalid format report/);
 });
