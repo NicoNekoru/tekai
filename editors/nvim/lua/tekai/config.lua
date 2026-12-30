@@ -4,9 +4,25 @@ M.defaults = {
   executable = "tekai",
   main_file = nil,
   config_file = nil,
+  -- Emit SyncTeX data, so the viewer and the source can find each other.
+  synctex = true,
+  -- Buffer-local mappings under <localleader>. See the README for the keys.
+  keymaps = false,
+  format = {
+    -- Safe fixes only: indentation and math delimiters, from [lint] in tekai.toml.
+    on_save = true,
+    timeout_ms = 2000,
+  },
   lint = {
     on_save = true,
     on_open = true,
+  },
+  live = {
+    -- "exact" rebuilds the complete PDF on each save. "fast" first shows only
+    -- the edited paragraphs, then the complete PDF after an idle pause.
+    mode = "exact",
+    -- Turn Live on when a TeX file opens.
+    auto = false,
   },
   build = {
     on_save = false,
@@ -20,8 +36,10 @@ M.defaults = {
     open_on_start = true,
     final_after_idle_ms = 1500,
     extra_args = {},
-    -- nil uses vim.ui.open. A list is executed with the PDF appended, and a
-    -- function receives the absolute PDF path.
+    -- nil finds Skim, Sioyek, or Zathura, then falls back to vim.ui.open.
+    -- "skim", "sioyek", and "zathura" select one. A list is executed with the
+    -- PDF appended. A function receives the PDF path and, for :Tekai view,
+    -- { file = ..., line = ..., column = ... }.
     viewer = nil,
   },
 }

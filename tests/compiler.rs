@@ -12,6 +12,9 @@ fn lock() -> MutexGuard<'static, ()> {
     TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// A PNG of one pixel, for documents that include a picture.
+const RED_PIXEL: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90wS\xde\0\0\0\x0cIDATx\x9cc\xf8\xcf\xc0\0\0\x03\x01\x01\0\xc9\xfe\x92\xef\0\0\0\0IEND\xaeB`\x82";
+
 #[path = "compiler/compiler_asymptote.rs"]
 mod compiler_asymptote;
 #[path = "compiler/compiler_aux_tools.rs"]

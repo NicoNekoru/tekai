@@ -164,7 +164,20 @@ Its effective defaults are:
 - draft-prepass policy: `auto`;
 - maximum TeX runs: `8`.
 
-The direct runner stops only when TeX and supported auxiliary outputs settle.
+The direct runner stops only when TeX and supported auxiliary outputs settle. It
+compares the files that TeX reads at the start of a pass with what the pass leaves
+behind, because LaTeX warns about changed labels and citations but not about
+counter totals, positions or list entries. A document that writes something new on
+every pass gets at most three extra passes for this.
+
+If TeX stops inside the job's own aux, contents or outline file, that file no
+longer fits the document. The runner removes those files and starts over once.
+
+Published sources often come with a finished bibliography and no database. If a
+database is missing and the source has a matching `.bbl` file, Tekai uses that file
+and says so. The database takes over as soon as it exists. A `.bbl` file made by
+Biber works only with the biblatex version it was made for.
+
 If `--max-runs` is exhausted, it returns an error and does not publish a
 successful cache state.
 
@@ -179,6 +192,7 @@ tekai build paper/main.tex --synctex
 tekai build paper/main.tex --shell-escape
 
 # Cache a compatible mylatexformat preamble dump.
+# Falls back to normal TeX, and says why, if a format would lose part of it.
 tekai build paper/main.tex --precompile-preamble
 
 # Select bibliography handling explicitly.
@@ -254,6 +268,15 @@ tekai watch paper/main.tex \
   --allow-warnings
 ```
 
+Ordinary watch is the better loop when an exact build is fast enough. A body edit
+usually needs one TeX pass, and the PDF is always the complete document.
+
+While watching, `tekai` replaces the PDF only with a complete new one, and keeps
+the last good one when a run fails. A viewer therefore never sees a partial file.
+One-shot builds still remove the PDF on failure, so scripts cannot pick up an
+outdated document. If a source changes while TeX is reading it, that build is
+superseded and the newer sources are built right away.
+
 The final build runs after the relevant file stream has been quiet for the
 configured interval. Use `--root DIR` when the watched tree is not the root
 document's parent. Use `--no-lint` only when another tool already owns linting.
@@ -261,6 +284,23 @@ document's parent. Use `--no-lint` only when another tool already owns linting.
 Watch mode follows source-scanned and recorder-discovered dependencies,
 including dependencies outside the project root. It ignores the configured
 output directory, `.git`, `target`, and `.tekai` trees.
+
+### Watch events
+
+`--report-json` writes one JSON object per line to stdout. Log text stays on
+stderr. The watch ends when the reader closes the pipe.
+
+| `event` | Fields |
+| --- | --- |
+| `watching` | `main` and `root`. Changes from now on are not missed. |
+| `lint_finished` | `ok`, `diagnostics`, `error_count`, `warning_count`, and `error` if sources were unreadable. Absent with `--no-lint`. |
+| `build_started` | `kind` |
+| `build_finished` | `kind`, `ok`, `superseded`, and either the [build report](#json-output) fields or `error` |
+
+`kind` says what the PDF contains: `exact` is the complete document, `preview`
+has placeholders, `fragment` has only the paragraphs around the last edit, and
+`prewarm` is internal preparation. A `superseded` result is always followed by
+another build. Ignore events and kinds that you do not recognize.
 
 ## Engines and runners
 
@@ -375,7 +415,10 @@ inputs allow the next build to skip TeX.
 The cache is TeX-aware:
 
 - metadata is the common fast path;
-- unchanged content survives harmless mtime-only touches;
+- unchanged content survives harmless mtime-only touches. The next cached build
+  verifies the content once and records the new metadata;
+- a failed or superseded build keeps the settled references, so the corrected
+  document needs one pass instead of a new convergence;
 - complete ordinary source bytes are validated, including comments, trailing
   spaces and text after apparent `\end{document}`/`\endinput` markers;
 - lookup identities and compilation generations prevent unsafe publication;
@@ -409,6 +452,8 @@ tekai check paper/main.tex --report-json --allow-warnings
 tekai lint paper --report-json --allow-warnings
 tekai format paper --report-json --allow-warnings
 tekai format paper --check --report-json
+tekai format --stdin-filepath main.tex --report-json < main.tex
+tekai watch paper/main.tex --no-lint --report-json
 tekai clean --dry-run --report-json
 ```
 
@@ -467,9 +512,16 @@ ignored directory. A file argument formats that file only, without following
 `\input` or `\include`. Use a directory to include its chapters, or use
 `check MAIN --fix` to fix only a root document's referenced source graph.
 
+`--stdin-filepath PATH` formats standard input instead of files and writes the
+result to stdout. PATH names the source in reports, decides whether its type is
+supported, and selects the nearest `tekai.toml` above it. It does not need to
+exist. Other file types pass through unchanged. Unlike the file mode, remaining
+lint diagnostics do not affect the exit status. `lint` accepts the same option.
+
 | Option | Behavior |
 | --- | --- |
 | `--config PATH` | Use this lint config instead of `./tekai.toml`. |
+| `--stdin-filepath PATH` | Format standard input as if it were PATH. |
 | `--check` | Compute safe fixes and list files that would change, without writing. |
 | `--report-json` | Emit the format report and lint diagnostics as JSON. |
 | `-q`, `--quiet` | Suppress text summaries and diagnostics. JSON reports and file/config errors are still emitted. |

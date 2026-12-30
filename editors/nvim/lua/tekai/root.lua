@@ -1,5 +1,6 @@
 local config = require("tekai.config")
 local protocol = require("tekai.protocol")
+local store = require("tekai.store")
 
 local M = {}
 
@@ -42,6 +43,11 @@ function M.project_dir(filename)
   return vim.fs.root(start, { "tekai.toml", ".git" }) or start
 end
 
+--- The nearest project file above a source, which is the one the CLI would use.
+function M.project_config(filename)
+  return vim.fs.find("tekai.toml", { path = vim.fs.dirname(vim.fs.normalize(filename)), upward = true, type = "file" })[1]
+end
+
 function M.command_cwd(main)
   return M.project_dir(main)
 end
@@ -59,6 +65,7 @@ local function configured_main(bufnr)
   return absolute(value, base)
 end
 
+--- Returns the main document, or nil, a message, and any documents to choose from.
 function M.resolve(bufnr, override)
   bufnr = bufnr or 0
   local current = vim.api.nvim_buf_get_name(bufnr)
@@ -109,8 +116,12 @@ function M.resolve(bufnr, override)
   if #candidates == 1 then
     return candidates[1]
   end
+  local chosen = store.get(project, "main")
+  if chosen and vim.tbl_contains(candidates, chosen) then
+    return chosen
+  end
   if #candidates > 1 then
-    return nil, "multiple root documents found; set require('tekai').setup({ main_file = '...' })"
+    return nil, "several main documents found; choose one with :Tekai main", candidates
   end
   return nil, "could not determine the root TeX file; set main_file or add a % !TEX root comment"
 end

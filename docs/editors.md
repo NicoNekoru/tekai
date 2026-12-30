@@ -7,8 +7,23 @@ compiler or linter, so editor, terminal, and CI behavior all use the same
 
 | Editor | Package | Diagnostics | Preview |
 | --- | --- | --- | --- |
-| VS Code | [`editors/vscode`](../editors/vscode/README.md) | Problems panel on open/save, lint, or strict check | PDF.js tab with forward/inverse SyncTeX, or system viewer |
-| Neovim | [`editors/nvim`](../editors/nvim/README.md) | `vim.diagnostic` on open/save or command | `vim.ui.open` or configured viewer |
+| VS Code | [`editors/vscode`](../editors/vscode/README.md) | Problems panel on open/save, lint, strict check, or live build | PDF.js tab with forward/inverse SyncTeX, or system viewer |
+| Neovim | [`editors/nvim`](../editors/nvim/README.md) | `vim.diagnostic` on open/save, command, or live build | Skim, Sioyek, or Zathura with forward/inverse SyncTeX, or any viewer |
+
+## Shared behavior
+
+Both integrations follow the same rules, so moving between them needs no
+relearning:
+
+- Saving is the only trigger. It formats, lints, and, while Live is on, updates
+  the PDF.
+- Live is one switch. The PDF it shows is the complete, exact document.
+- One indicator says whether the PDF matches the source. A failed update keeps
+  the last good PDF and names the file and line.
+- Automatic work never interrupts. Messages appear only for something the user
+  asked for, or once when a new kind of problem starts.
+- Formatting edits only what differs, never blocks a save, and can be turned
+  off per project.
 
 ## Root documents
 
@@ -56,19 +71,27 @@ exact source graph and policy that gated the accompanying build. Editors should
 replace their Tekai diagnostic namespace from that array so annotations cannot
 drift from the explicit check result.
 
-Safe source repairs are available through `tekai format FILE --config CONFIG`.
-It changes files on disk without compiling, so save editor buffers first.
-`format --check --report-json` reports available repairs without writing.
-Its JSON includes the standard lint diagnostics plus fix counts and paths.
-These are CLI commands, not editor formatting providers. See
-[Formatting](usage.md#formatting) for file selection, config lookup, and exit codes.
-
-Build clients consume `pdf_path` from `tekai build MAIN --report-json`. Live
-preview uses the CLI's own watcher and dependency graph:
+Formatting clients send the buffer, saved or not, and apply the result:
 
 ```sh
-tekai watch MAIN --preview --allow-warnings --final-after-idle-ms 1500
+tekai format --stdin-filepath FILE --report-json --config CONFIG < buffer
 ```
+
+The JSON has the complete text in `formatted`, `fixes_applied`, and the lint
+diagnostics that remain. Without `--report-json`, stdout is the formatted text.
+Remaining diagnostics never fail this command, so generic formatter plugins can
+use it as a filter. Safe fixes keep the number of lines, which lets a client turn
+the result into small per-line edits. See [Formatting](usage.md#formatting).
+
+Build clients consume `pdf_path` from `tekai build MAIN --report-json`. Live
+uses the CLI's own watcher and dependency graph:
+
+```sh
+tekai watch MAIN --no-lint --synctex --report-json
+```
+
+Each line on stdout is one [watch event](usage.md#watch-events). `--no-lint`
+leaves diagnostics to the editor, which already lints on save.
 
 The editor only owns process lifecycle, diagnostics presentation, root
 selection, and PDF opening. Tekai continues to own build modes, caching,

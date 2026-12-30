@@ -1977,6 +1977,7 @@ pub unsafe fn pdfmapfile(mut t: integer) {
     let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
         unsafe { crate::generated::pdftexextra::state() };
 
+    crate::format_state::note(r"\pdfmapfile");
     process_map_item(
         makecstring(ztokenstostring(t) as integer),
         MAPFILE as ::core::ffi::c_int,
@@ -1987,6 +1988,7 @@ pub unsafe fn pdfmapline(mut t: integer) {
     let __tekai_state_generated_pdftexextra: *mut crate::generated::pdftexextra::State =
         unsafe { crate::generated::pdftexextra::state() };
 
+    crate::format_state::note(r"\pdfmapline");
     process_map_item(
         makecstring(ztokenstostring(t) as integer),
         MAPLINE as ::core::ffi::c_int,

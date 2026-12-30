@@ -1,10 +1,38 @@
 html, body { margin: 0; height: 100%; overflow: hidden; color: var(--vscode-editor-foreground); background: var(--vscode-editor-background); font: var(--vscode-font-size) var(--vscode-font-family); }
-nav { height: 42px; display: flex; align-items: center; gap: 6px; padding: 0 8px; overflow-x: auto; white-space: nowrap; }
-button, input { color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, #666); border-radius: 3px; padding: 4px 6px; }
-button { cursor: pointer; }
-button:focus-visible, input:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
-#page { width: 44px; }
-#search { width: 130px; }
-#status { margin-left: auto; font-size: 11px; }
-#container { position: absolute; inset: 42px 0 0; overflow: auto; background: #525659; }
+body { display: flex; flex-direction: column; }
+
+nav { flex: none; box-sizing: border-box; height: 35px; display: flex; align-items: center; gap: 12px; padding: 0 8px; overflow: hidden; white-space: nowrap; border-bottom: 1px solid var(--vscode-editorGroup-border, transparent); }
+.group { display: flex; align-items: center; gap: 2px; flex: none; }
+nav button { min-width: 24px; height: 24px; padding: 0 6px; color: inherit; background: none; border: 0; border-radius: 4px; cursor: pointer; font: inherit; }
+nav button:hover { background: var(--vscode-toolbar-hoverBackground); }
+nav input { height: 22px; box-sizing: border-box; padding: 0 6px; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, transparent); border-radius: 3px; font: inherit; }
+button:focus-visible, input:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+#page { width: 40px; text-align: right; appearance: textfield; }
+#page::-webkit-inner-spin-button { display: none; }
+#count { margin: 0 4px; }
+#fit { min-width: 48px; }
+#search { width: 110px; }
+#matches { margin-left: 4px; }
+
+/* The light and its words answer the only question that changes: is this the
+   document I just wrote? Color is never the only signal. */
+#freshness { margin-left: auto; display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--vscode-descriptionForeground); }
+#status { overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+#light { flex: none; width: 8px; height: 8px; box-sizing: border-box; border: 1px solid currentColor; border-radius: 50%; }
+[data-state="live"] #light { background: var(--vscode-testing-iconPassed, #3fb950); border-color: transparent; }
+[data-state="building"] #light { background: var(--vscode-charts-yellow, #d29922); border-color: transparent; }
+[data-state="error"] #light { background: var(--vscode-testing-iconFailed, #f85149); border-color: transparent; }
+
+/* Lies over the page. Pushing it down would move the text being read. */
+#banner { position: absolute; z-index: 20; top: 35px; left: 0; right: 0; padding: 6px 12px; text-align: left; color: var(--vscode-inputValidation-errorForeground, var(--vscode-editor-foreground)); background: var(--vscode-inputValidation-errorBackground); border: 0; border-bottom: 1px solid var(--vscode-inputValidation-errorBorder); cursor: pointer; font: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#banner[hidden] { display: none; }
+
+#stage { position: relative; flex: 1; min-height: 0; background: #525659; }
+/* A replacement renders in place behind the current document, then takes over. */
+.view { position: absolute; inset: 0; overflow: auto; }
+.view.preparing { visibility: hidden; }
+
 .sync-marker { position: absolute; width: 110px; height: 22px; transform: translate(-8px, -16px); background: #ffd54f80; border: 2px solid #e3a800; pointer-events: none; z-index: 10; }
+
+@media (max-width: 620px) { #matches, #search { display: none; } }
+@media (max-width: 440px) { #status { display: none; } }

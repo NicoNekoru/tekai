@@ -59,10 +59,49 @@ function M.decode_check(stdout)
   return report
 end
 
-function M.built_pdf(line)
-  local pdf = line:match("[Bb][Uu][Ii][Ll][Tt]%s+(.+%.pdf)%s+in%s+[%d%.]+[%aµ]+")
-    or line:match("[Cc][Aa][Cc][Hh][Ee][Dd]%s+(.+%.pdf)%s+in%s+[%d%.]+[%aµ]+")
-  return pdf and vim.trim(pdf) or nil
+function M.decode_format(stdout)
+  local ok, report = pcall(vim.json.decode, stdout)
+  if not ok or type(report) ~= "table" or type(report.formatted) ~= "string" then
+    return nil, "Tekai returned an invalid format report"
+  end
+  return report
+end
+
+--- One line of `tekai watch --report-json`. Newer event types are ignored.
+function M.decode_event(line)
+  local ok, event = pcall(vim.json.decode, line, { luanil = { object = true } })
+  if not ok or type(event) ~= "table" or type(event.event) ~= "string" then
+    return nil, "Tekai returned an invalid live event"
+  end
+  return event
+end
+
+--- TeX errors with their source, from a failed build's message.
+function M.tex_errors(message, directory)
+  local errors = {}
+  for line in (message .. "\n"):gmatch("(.-)\r?\n") do
+    local file, number, text = line:match("^(.+%.%a+):(%d+):%s*(.+)$")
+    local extension = file and file:match("%.(%a+)$"):lower()
+    if
+      file
+      and vim.tbl_contains({ "tex", "ltx", "sty", "cls", "aux", "bbl" }, extension)
+      and tonumber(number) > 0
+      and not text:find("==> Fatal error", 1, true)
+    then
+      local absolute = file:sub(1, 1) == "/" and file or vim.fs.joinpath(directory, file)
+      table.insert(errors, { file = vim.fs.normalize(absolute), line = tonumber(number), message = text })
+    end
+  end
+  return errors
+end
+
+--- What to do about a command that failed before it read the document.
+function M.installation_problem(stderr)
+  for _, flag in ipairs({ "--stdin-filepath", "--report-json" }) do
+    if stderr and stderr:find(("unexpected argument '%s'"):format(flag), 1, true) then
+      return "this feature needs a newer Tekai. Run: brew upgrade tekai"
+    end
+  end
 end
 
 return M

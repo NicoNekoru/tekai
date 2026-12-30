@@ -20,13 +20,15 @@ export async function run(): Promise<void> {
   await config.update("executable", process.env.TEKAI_EXECUTABLE ?? "tekai", vscode.ConfigurationTarget.Workspace);
   await config.update("synctex.executable", process.env.SYNCTEX_EXECUTABLE ?? "synctex", vscode.ConfigurationTarget.Workspace);
   await config.update("lint.run", "manual", vscode.ConfigurationTarget.Workspace);
+  // The strict-check cases below need sources that saving would repair.
+  await config.update("format.onSave", false, vscode.ConfigurationTarget.Workspace);
   const document = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, "chapter.tex"));
   assert.equal(document.languageId, "latex", "VS Code supplies the LaTeX language without Workshop");
   const editor = await vscode.window.showTextDocument(document);
   const extension = vscode.extensions.getExtension("tekai.tekai")!;
   await extension.activate();
   const commands = await vscode.commands.getCommands();
-  for (const command of ["tekai.check", "tekai.forwardSync", "tekai.toggleWatch", "tekai.health"]) { assert(commands.includes(command)); }
+  for (const command of ["tekai.check", "tekai.forwardSync", "tekai.toggleWatch", "tekai.health", "tekai.menu", "tekai.format"]) { assert(commands.includes(command)); }
   const citationPosition = document.positionAt(document.getText().indexOf("knuth") + 2);
   const workshop = vscode.extensions.getExtension("james-yu.latex-workshop");
   if (process.env.WORKSHOP_EXTENSION_PATH) {
@@ -175,7 +177,56 @@ export async function run(): Promise<void> {
     assert(await hasSyncTeXMap(nestedPdf.fsPath), "forward sync rebuilds a missing map into the same output directory");
     console.log("PASS nested-paper working directory, configured output path, missing-map error and rebuild recovery");
     await testProjectConfigs(root, config);
+    await config.update("workingDirectory", "workspace", vscode.ConfigurationTarget.Workspace);
+    await config.update("configFile", "", vscode.ConfigurationTarget.Workspace);
+    await testSavingAndLive(root, config);
   }
+}
+
+async function testSavingAndLive(root: vscode.Uri, config: vscode.WorkspaceConfiguration): Promise<void> {
+  const uri = vscode.Uri.joinPath(root, "live.tex");
+  const pdf = vscode.Uri.joinPath(root, "build/live.pdf");
+  const text = (item: string) => `\\documentclass{article}\n\\begin{document}\n\\begin{itemize}\n${item}\n\\end{itemize}\n\\end{document}\n`;
+  await vscode.workspace.fs.writeFile(uri, Buffer.from(text("  \\item Inline $x$.")));
+  const document = await vscode.workspace.openTextDocument(uri);
+  const editor = await vscode.window.showTextDocument(document, vscode.ViewColumn.One);
+  const replaceItem = async (item: string) => {
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(uri, document.lineAt(3).range, item);
+    await vscode.workspace.applyEdit(edit);
+    await document.save();
+  };
+
+  // Format Document and the quick fix use the same safe fixes as the CLI.
+  const edits = await vscode.commands.executeCommand<vscode.TextEdit[]>("vscode.executeFormatDocumentProvider", uri, { tabSize: 4, insertSpaces: true });
+  assert(edits.length > 0 && edits.every((edit) => edit.range.start.line === 3 && edit.range.end.line === 3), "only the changed line is edited");
+  await config.update("format.onSave", true, vscode.ConfigurationTarget.Workspace);
+  await replaceItem("  \\item Saved $x$ here.");
+  assert.equal(document.lineAt(3).text, "\t\\item Saved \\(x\\) here.", "saving applies the safe fixes");
+  assert.equal(document.isDirty, false, "the fixes are part of the same save");
+  editor.selection = new vscode.Selection(3, 7, 3, 7);
+  await document.save();
+  assert.equal(editor.selection.active.character, 7);
+
+  await vscode.commands.executeCommand("tekai.watch");
+  const size = async () => { try { return (await vscode.workspace.fs.stat(pdf)).size; } catch { return 0; } };
+  await eventually(async () => await size() > 0);
+  await eventually(async () => vscode.window.tabGroups.all.some((group) => group.tabs.some((tab) => tab.input instanceof vscode.TabInputCustom && tab.input.uri.fsPath === pdf.fsPath)));
+  const compileErrors = () => vscode.languages.getDiagnostics(uri).filter((entry) => entry.code === "tex/compile");
+  await replaceItem("\t\\item \\UndefinedTekaiLiveTest");
+  await eventually(async () => compileErrors().length === 1);
+  assert.equal(compileErrors()[0].range.start.line, 3, "Live reports the error where it is");
+  assert(await size() > 0, "a failed update keeps the last good PDF");
+  const failed = (await vscode.workspace.fs.stat(pdf)).mtime;
+  await replaceItem("\t\\item Corrected.");
+  await eventually(async () => compileErrors().length === 0 && (await vscode.workspace.fs.stat(pdf)).mtime > failed);
+  await vscode.commands.executeCommand("tekai.stop");
+  const stopped = (await vscode.workspace.fs.stat(pdf)).mtime;
+  await replaceItem("\t\\item After Live.");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.equal((await vscode.workspace.fs.stat(pdf)).mtime, stopped, "saving no longer builds once Live is off");
+  await config.update("format.onSave", false, vscode.ConfigurationTarget.Workspace);
+  console.log("PASS format on save, Format Document, Live updates, live compile errors, last good PDF, Live off");
 }
 
 async function testProjectConfigs(root: vscode.Uri, config: vscode.WorkspaceConfiguration): Promise<void> {

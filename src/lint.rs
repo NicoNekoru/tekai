@@ -493,6 +493,20 @@ pub fn fix_paths(paths: &[PathBuf], config: &LintConfig) -> Result<FixReport> {
     })
 }
 
+/// The complete fixed source and the number of fixes, for text that may not be
+/// on disk yet. `path` only names the source in diagnostics.
+pub fn fix_text(path: &Path, source: &str, config: &LintConfig) -> (String, usize) {
+    if !is_lintable(path) {
+        return (source.to_string(), 0);
+    }
+    fix_source(path, source, config)
+}
+
+/// Whether lint and format apply to a file with this name.
+pub fn is_lintable(path: &Path) -> bool {
+    is_tex_like(path)
+}
+
 /// Compute the same fixes as `fix_paths` without writing any source files.
 pub fn preview_fixes(paths: &[PathBuf], config: &LintConfig) -> Result<FixPreview> {
     process_fixes(paths, config, false)

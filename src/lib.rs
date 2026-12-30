@@ -8,4 +8,6 @@ pub mod lint;
 pub mod packages;
 #[doc(hidden)]
 pub mod process_runner;
+#[doc(hidden)]
+pub mod report;
 pub mod watch;

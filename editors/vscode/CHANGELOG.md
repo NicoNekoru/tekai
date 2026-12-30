@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0
+
+- Turn Live into one switch. Each save updates the complete, exact PDF. The
+  previous preview replaced it with a one-page fragment until you paused. That
+  behavior remains available as `tekai.live.mode: "fast"`.
+- Format on save, on by default, plus Format Document and a quick fix for safe
+  repairs. Minimal edits keep the cursor and folds in place. The first change in
+  a project without `tekai.toml` is explained and can be undone in one click.
+- Swap PDFs without a blank frame and without moving the page being read.
+- Report compile errors from Live in Problems, the status bar, and a banner in
+  the PDF that leads to the line. Previously they only reached the output log.
+- Replace the status text with one state and a menu of actions.
+- Keep Live on across window reloads, and restart it when `tekai.toml` changes.
+- Remember the chosen main document in workspaces with several papers.
+- Find Homebrew and Cargo installs when the editor does not inherit PATH, and
+  explain a missing or outdated CLI with its install command.
+
 ## 0.3.4
 
 - Explain lint-blocked checks with counts, the first issue, and an explicit
