@@ -1,0 +1,34 @@
+# CI runs the suite with cargo-nextest: one process per test, so tests that
+# change the environment or take an in-process lock can still run in parallel.
+nextest-version = "0.9.155"
+
+[profile.ci]
+# Report every failure. Never retry one until it passes.
+fail-fast = false
+retries = 0
+failure-output = "immediate-final"
+final-status-level = "slow"
+slow-timeout = { period = "60s", terminate-after = 4 }
+
+[profile.ci.junit]
+path = "junit.xml"
+# Optional integrations print a notice when their program is missing.
+store-success-output = true
+
+# These need the machine to themselves. `tekai clean` waits for every other Tekai
+# build of the same user. The rest depend on deadlines, or on file events arriving
+# while TeX is still busy. Run them first: later on, idle threads would have to
+# wait for the longest test to finish.
+[[profile.ci.overrides]]
+filter = "binary(cli_clean) + binary(cli_engine_cancellation) + binary(cli_watch) + binary(standalone_cli)"
+threads-required = "num-test-threads"
+priority = 100
+
+# Start the longest tests early so that none is left running alone at the end.
+[[profile.ci.overrides]]
+filter = """
+test(bundled_runtime_builds_large_papers) + test(arbitrary_exit_sequences)
++ test(bundled_runner_reuses_pgf_figures) + test(simple_capture_workloads_remain_linear)
++ test(source_graph_deep_source_and_aux_chains) + test(bundle_contains_packages_fonts)
+"""
+priority = 50

@@ -31,10 +31,33 @@ debug = "line-tables-only"
 split-debuginfo = "packed"
 incremental = false
 
+# The engine build script repacks 140 MB of TeX inputs. Unoptimized, that takes
+# longer than compiling the engine. These overrides also cover build scripts.
+[profile.dev.package]
+crc32fast.opt-level = 3
+flate2.opt-level = 3
+zlib-rs.opt-level = 3
+
+# Integration tests in CI. Same assertions and overflow checks as dev, but the
+# tests spend nearly all their time inside the TeX engine, so optimize only it.
+[profile.ci]
+inherits = "dev"
+split-debuginfo = "unpacked"
+
+[profile.ci.package]
+tekai-engine.opt-level = 1
+
 [profile.release]
 codegen-units = 1
 lto = "fat"
 panic = "unwind"
+
+# Already the level for the shipped code. Naming it also applies it to the
+# build script, whose output does not depend on its own optimization level.
+[profile.release.package]
+crc32fast.opt-level = 3
+flate2.opt-level = 3
+zlib-rs.opt-level = 3
 
 [dependencies]
 anyhow = "1.0"

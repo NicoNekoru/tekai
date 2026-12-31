@@ -44,21 +44,34 @@ defaults:
 
 env:
   RUST_TOOLCHAIN: '1.99.0'
+  CARGO_INCREMENTAL: '0'
+  PROPTEST_CASES: '128'
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  # Candidate checks must not silently regain a native C build dependency.
+  CC: /usr/bin/false
+  CXX: /usr/bin/false
+  # One build of the workspace also covers the standalone engine binary. The
+  # feature only enables that binary and its tests, so nothing builds twice.
+  WORKSPACE: --locked --workspace --features tekai-engine/standalone-binary
+  UNIT_TESTS: --lib --bins
+  # Every integration target, with only the TeX engine optimized (Cargo.toml).
+  INTEGRATION_TESTS: --cargo-profile ci --test=*
+  # Keep line tables, but skip a dsymutil pass over every test executable.
+  CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: unpacked
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Checking and linting need no Apple SDK, so these jobs compile for macOS on
+  # Linux and leave the scarcer macOS runners to jobs that execute Tekai.
   verify-msrv:
-    name: Rust 1.89 MSRV compile check (macOS ARM)
-    runs-on: macos-15
-    timeout-minutes: 30
+    name: Rust 1.89 MSRV compile check (macOS ARM target)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     env:
       RUST_TOOLCHAIN: '1.89.0'
-      CARGO_INCREMENTAL: '0'
-      CC: /usr/bin/false
-      CXX: /usr/bin/false
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -66,192 +79,299 @@ jobs:
 
       - name: Install the minimum supported Rust toolchain
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
           rustup default "$RUST_TOOLCHAIN"
           rustc -Vv
 
       - name: Compile all workspace targets and the standalone engine
-        run: |
-          export CARGO_TARGET_DIR="$(mktemp -d "${{ runner.temp }}/tekai-msrv-target.XXXXXX")"
-          cargo check --workspace --all-targets --locked
-          # The engine binary is excluded unless its required feature is enabled.
-          cargo check -p tekai-engine --all-targets --no-default-features --features standalone-binary --locked
+        run: cargo check $WORKSPACE --all-targets --target aarch64-apple-darwin
 
-  verify-light:
-    name: Rust and TeX lookup (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(inputs.runner_arch == 'intel' && '["macos-15-intel"]' || inputs.runner_arch == 'arm64' && '["macos-15"]' || '["macos-15", "macos-15-intel"]') }}
-    env:
-      PROPTEST_CASES: '128'
-      CARGO_INCREMENTAL: '0'
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      # Candidate checks must not silently regain a native C build dependency.
-      CC: /usr/bin/false
-      CXX: /usr/bin/false
+  lint:
+    name: Format and Clippy (both macOS targets)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
 
-      - name: Install Python with native owned-child wait support
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -Vv
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint all workspace targets and the standalone engine
+        run: |
+          cargo clippy $WORKSPACE --all-targets \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin -- -D warnings
+
+  audit-policy:
+    name: Mocked audit-runner policy
+    # Main pushes do not call the performance workflow. PR/manual runs
+    # already cover these mocked policy tests through its Linux discovery.
+    # These tests do not establish native process-supervision coverage.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.13'
 
-      - name: Require waitid and unreaped-child observation
-        run: |
-          python3 -B -c 'import os, sys; required = ("waitid", "WNOWAIT", "WEXITED", "WNOHANG", "P_PID"); missing = [name for name in required if not hasattr(os, name)]; print(sys.version); sys.exit("Missing owned-child OS support: " + ", ".join(missing) if missing else 0)'
-
-      - name: Isolate build caches and record the property-test seed
-        env:
-          CI_REPORT_DIR: ${{ runner.temp }}/tekai-ci-reports
-          CI_CACHE_ROOT: ${{ runner.temp }}/tekai-ci-cache
-          CARGO_TARGET_DIR: ${{ runner.temp }}/tekai-ci-target
-          PROPERTY_SEED_MATERIAL: ${{ github.sha }}-${{ runner.arch }}-debug
-        run: |
-          mkdir -p "$CI_REPORT_DIR"
-          property_seed="$(python3 -c 'import hashlib, os; print(int.from_bytes(hashlib.sha256(os.environ["PROPERTY_SEED_MATERIAL"].encode()).digest()[:8], "big"))')"
-          printf '%s\n' \
-            "CI_REPORT_DIR=$CI_REPORT_DIR" \
-            "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
-            "TEKAI_FORMAT_CACHE=$CI_CACHE_ROOT/formats" \
-            "TEKAI_AUX_CACHE=$CI_CACHE_ROOT/aux" \
-            "TEKAI_BIBTEX_CACHE=$CI_CACHE_ROOT/bibtex" \
-            "TEKAI_ENGINE_CACHE=$CI_CACHE_ROOT/engine" \
-            "PROPTEST_RNG_SEED=$property_seed" >> "$GITHUB_ENV"
-          printf 'PROPTEST_RNG_SEED=%s\nPROPTEST_CASES=%s\nRUST_TOOLCHAIN=%s\n' "$property_seed" "$PROPTEST_CASES" "$RUST_TOOLCHAIN" | tee "$CI_REPORT_DIR/property-config.txt"
-
-      - name: Test mocked audit-runner policy on main pushes
-        # Main pushes do not call the performance workflow. PR/manual runs
-        # already cover these mocked policy tests through its Linux discovery.
-        # These tests do not establish native process-supervision coverage.
-        if: matrix.os == 'macos-15' && github.event_name == 'push'
+      - name: Test mocked audit-runner policy
         run: |
           test -f tools/test_audit_runtime.py
-          python3 -B -m unittest discover -s tools -p test_audit_runtime.py -v 2>&1 | tee "$CI_REPORT_DIR/audit-runner-tests.log"
+          python3 -B -m unittest discover -s tools -p test_audit_runtime.py -v
 
-      - name: Install Rust
+  # GitHub runs few macOS jobs at once for one account, and a pull request also
+  # needs one for the performance gate. Prefer fuller jobs over more of them.
+  unit-tests-arm:
+    name: Unit and doc tests (macos-15)
+    if: inputs.runner_arch != 'intel'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Isolate build caches and record the property-test seed
+        run: bash tools/ci_prepare.sh
+
+      - name: Install Rust and nextest
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
           rustc -Vv | tee "$CI_REPORT_DIR/rustc.txt"
+          bash tools/ci_install_nextest.sh
 
-      - name: Verify self-contained checks before installing TeX
-        run: cargo test --locked --timings --test cli_self_contained -- --include-ignored --test-threads=1 2>&1 | tee "$CI_REPORT_DIR/self-contained-tests.log"
+      - name: Build unit tests
+        run: cargo nextest run $WORKSPACE $UNIT_TESTS --no-run --timings
 
-      - name: Verify native shared-tree lookup without installed TeX
-        run: cargo test --locked --timings --test cli_texmf -- --test-threads=1 --skip real_tex_installation_agrees_on_shared_paths_and_compiles_ctan_package 2>&1 | tee "$CI_REPORT_DIR/bundled-lookup-tests.log"
+      - name: Run unit tests
+        run: bash tools/ci_tests.sh unit $WORKSPACE $UNIT_TESTS
 
-      - name: Install prebuilt PDF tools on Intel
-        if: runner.arch == 'X64'
-        timeout-minutes: 10
-        run: bash tools/ci_intel_pdf_tools.sh --with-ghostscript
-
-      - name: Install TeX
-        run: |
-          if [[ "$RUNNER_ARCH" != X64 ]]; then
-            brew install ghostscript poppler
-          fi
-          gs --version
-          pdftotext -v
-          brew install --cask basictex
-          echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
-
-      - name: Require the real TeX reference gate
-        env:
-          TEKAI_REQUIRE_SYSTEM_TEX: "1"
-        run: |
-          kpsewhich --version
-          pdflatex --version
-          mktexlsr --version
-          test -n "$(kpsewhich --progname=pdflatex xspace.sty)"
-          cargo test --locked --timings --test cli_texmf real_tex_installation_agrees_on_shared_paths_and_compiles_ctan_package -- --exact --nocapture --test-threads=1 2>&1 | tee "$CI_REPORT_DIR/system-tex-tests.log"
-          # A renamed/missing reference test must not silently become a green
-          # zero-test invocation. The required gate executes exactly one test.
-          python3 -B -c 'from pathlib import Path; import sys; sys.exit(0 if "test result: ok. 1 passed;" in Path(sys.argv[1]).read_text() else "Required system TeX test did not execute exactly once")' "$CI_REPORT_DIR/system-tex-tests.log"
-
-      - name: Run Rust checks
-        run: |
-          cargo fmt --all --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy -p tekai-engine --all-targets --no-default-features --features standalone-binary --locked -- -D warnings
-          cargo build -p tekai-engine --bin tekai-engine --no-default-features --features standalone-binary --locked --timings 2>&1 | tee "$CI_REPORT_DIR/standalone-build.log"
-          cargo test --workspace --locked --timings --lib --bins -- --test-threads=1 2>&1 | tee "$CI_REPORT_DIR/debug-unit-tests.log"
-          cargo test --workspace --locked --timings --doc -- --test-threads=1 2>&1 | tee "$CI_REPORT_DIR/doc-tests.log"
-          # Cargo has no test-target exclusion switch. Discover integration
-          # targets instead of maintaining an allowlist that could omit new tests.
-          # These two targets already ran completely before TeX installation,
-          # and cli_texmf's real-system test ran separately after installation.
-          python3 - <<'PY' 2>&1 | tee "$CI_REPORT_DIR/integration-tests.log"
-          import json
-          import subprocess
-          metadata = json.loads(subprocess.check_output([
-              "cargo", "metadata", "--locked", "--no-deps", "--format-version=1"
-          ], text=True))
-          members = set(metadata["workspace_members"])
-          excluded = {"cli_self_contained", "cli_texmf"}
-          for package in sorted(metadata["packages"], key=lambda package: package["name"]):
-              if package["id"] not in members:
-                  continue
-              targets = sorted((
-                  target for target in package["targets"]
-                  if "test" in target["kind"] and target["test"]
-                  and not (package["name"] == "tekai" and target["name"] in excluded)
-              ), key=lambda target: target["name"])
-              required_standalone = package["name"] == "tekai-engine" and any(
-                  target["name"] == "standalone_cli" for target in targets
-              )
-              if package["name"] == "tekai-engine" and not required_standalone:
-                  raise SystemExit("Required standalone CLI target was not discovered")
-              if not targets:
-                  continue
-              # Required-feature targets must execute rather than being omitted
-              # by default discovery. Union per package, with one feature flag.
-              features = sorted({
-                  feature for target in targets
-                  for feature in target.get("required-features", [])
-              })
-              command = ["cargo", "test", "--color", "never", "--locked", "--timings", "-p", package["name"]]
-              if features:
-                  command.extend(["--features", ",".join(features)])
-              for target in targets:
-                  command.extend(["--test", target["name"]])
-              command.extend(["--", "--test-threads=1"])
-              print("Running", " ".join(command), flush=True)
-              active_standalone = False
-              standalone_completed = False
-              with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
-                  for line in process.stdout:
-                      print(line, end="", flush=True)
-                      if "Running tests/standalone_cli.rs (" in line:
-                          active_standalone = True
-                      if active_standalone and line.startswith("test result:"):
-                          if not line.startswith("test result: ok. 2 passed; 0 failed; 0 ignored;"):
-                              raise SystemExit("Required standalone CLI tests did not both execute successfully")
-                          standalone_completed = True
-                          active_standalone = False
-                  result = process.wait()
-              if result:
-                  raise subprocess.CalledProcessError(result, command)
-              if required_standalone and not standalone_completed:
-                  raise SystemExit("Required standalone CLI test summary was not observed")
-          PY
+      - name: Run doc tests
+        run: cargo test $WORKSPACE --doc 2>&1 | tee "$CI_REPORT_DIR/doc-tests.log"
 
       - name: Upload test logs and reproducible property configuration
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: core-tests-${{ matrix.os }}-${{ runner.arch }}
+          name: core-tests-macos-15-unit
           path: |
             ${{ runner.temp }}/tekai-ci-reports/
-            ${{ runner.temp }}/tekai-ci-target/cargo-timings/
+            ${{ runner.temp }}/tekai-ci/target/cargo-timings/
             **/proptest-regressions/**/*.txt
           if-no-files-found: warn
           retention-days: 14
+
+  integration-tests-arm:
+    name: Integration tests (macos-15)
+    if: inputs.runner_arch != 'intel'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Isolate build caches and record the property-test seed
+        run: bash tools/ci_prepare.sh
+
+      - name: Start preparing for TeX, without installing it
+        run: bash tools/ci_tex_tools.sh start prepare
+
+      - name: Install Rust and nextest
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -Vv | tee "$CI_REPORT_DIR/rustc.txt"
+          bash tools/ci_install_nextest.sh
+
+      - name: Build integration tests
+        id: build
+        run: cargo nextest run $WORKSPACE $INTEGRATION_TESTS --no-run --timings
+
+      - name: Verify self-contained behavior before installing TeX
+        run: bash tools/ci_tests.sh bundled $WORKSPACE $INTEGRATION_TESTS
+
+      - name: Install TeX
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          bash tools/ci_tex_tools.sh wait
+          bash tools/ci_tex_tools.sh install
+
+      - name: Run the remaining integration tests with TeX installed
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tools/ci_tests.sh installed-tex $WORKSPACE $INTEGRATION_TESTS
+
+      - name: Upload test logs and reproducible property configuration
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: core-tests-macos-15-integration
+          path: |
+            ${{ runner.temp }}/tekai-ci-reports/
+            ${{ runner.temp }}/tekai-ci/target/cargo-timings/
+            **/proptest-regressions/**/*.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Hosted Intel Macs take over twice as long to compile this workspace. Build
+  # their tests on ARM and use the Intel machines only to run them.
+  build-intel-unit-tests:
+    name: Build Intel unit tests (on ARM)
+    if: inputs.runner_arch != 'arm64'
+    runs-on: macos-15
+    timeout-minutes: 15
+    env: &intel-unit
+      CI_TARGET_ARCH: X64
+      TESTS: unit
+      SUITE: unit
+    steps: &build-intel-tests
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Isolate build caches and record the property-test seed
+        run: bash tools/ci_prepare.sh
+
+      - name: Install Rust and nextest
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target x86_64-apple-darwin
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -Vv | tee "$CI_REPORT_DIR/rustc.txt"
+          bash tools/ci_install_nextest.sh
+
+      - name: Build and archive the tests
+        run: |
+          if [[ "$TESTS" == unit ]]; then selection=$UNIT_TESTS; else selection=$INTEGRATION_TESTS; fi
+          cargo nextest archive $WORKSPACE $selection --target x86_64-apple-darwin --timings \
+            --zstd-level -5 --archive-file "$RUNNER_TEMP/tests.tar.zst"
+          # Several executables embed the same 140 MB of TeX inputs. A window
+          # long enough to span them stores that data once.
+          mkdir "$RUNNER_TEMP/intel-tests"
+          zstd -dc "$RUNNER_TEMP/tests.tar.zst" | zstd -T0 --long=31 -o "$RUNNER_TEMP/intel-tests/tests.tar.zst"
+          # The same nextest binary runs on both architectures.
+          cp "$(command -v cargo-nextest)" "$RUNNER_TEMP/intel-tests/"
+          ls -l "$RUNNER_TEMP/tests.tar.zst" "$RUNNER_TEMP/intel-tests"
+
+      - name: Hand the tests to the Intel runners
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: intel-${{ env.TESTS }}-tests
+          path: ${{ runner.temp }}/intel-tests/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  build-intel-integration-tests:
+    name: Build Intel integration tests (on ARM)
+    if: inputs.runner_arch != 'arm64'
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      CI_TARGET_ARCH: X64
+      TESTS: integration
+    steps: *build-intel-tests
+
+  unit-tests-intel:
+    name: Unit tests (macos-15-intel)
+    needs: build-intel-unit-tests
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    env: *intel-unit
+    steps: &run-intel-tests
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Isolate build caches and record the property-test seed
+        run: bash tools/ci_prepare.sh
+
+      - name: Start installing TeX
+        if: env.SUITE == 'installed-tex'
+        run: bash tools/ci_tex_tools.sh start install
+
+      - name: Wait for the Intel tests
+        if: env.SUITE == 'installed-tex'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci_wait_for_artifact.sh "intel-$TESTS-tests" 'Build Intel integration tests (on ARM)'
+
+      - name: Download the Intel tests
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: intel-${{ env.TESTS }}-tests
+          path: ${{ runner.temp }}/intel-tests
+
+      - name: Unpack the tests at the path they were built for
+        run: |
+          mkdir -p "$CARGO_TARGET_DIR"
+          zstd -dc --long=31 "$RUNNER_TEMP/intel-tests/tests.tar.zst" | tar -xf - -C "${CARGO_TARGET_DIR%/target}"
+          chmod +x "$RUNNER_TEMP/intel-tests/cargo-nextest"
+          echo "$RUNNER_TEMP/intel-tests" >> "$GITHUB_PATH"
+
+      - name: Finish installing TeX
+        if: env.SUITE == 'installed-tex'
+        run: bash tools/ci_tex_tools.sh wait
+
+      - name: Run tests
+        run: |
+          bash tools/ci_tests.sh "$SUITE" --target-dir-remap "$CARGO_TARGET_DIR" \
+            --cargo-metadata "$CARGO_TARGET_DIR/nextest/cargo-metadata.json" \
+            --binaries-metadata "$CARGO_TARGET_DIR/nextest/binaries-metadata.json"
+
+      - name: Upload test logs and reproducible property configuration
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: core-tests-macos-15-intel-${{ env.SUITE }}
+          path: |
+            ${{ runner.temp }}/tekai-ci-reports/
+            ${{ runner.temp }}/tekai-ci/target/cargo-timings/
+            **/proptest-regressions/**/*.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  integration-tests-intel:
+    name: Integration tests (macos-15-intel, bundled)
+    needs: build-intel-integration-tests
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    env:
+      CI_TARGET_ARCH: X64
+      TESTS: integration
+      SUITE: bundled
+    steps: *run-intel-tests
+
+  # Installing TeX takes about as long as building the tests. Start right away
+  # and wait for the build in a step, so that the two overlap. Keep this job
+  # after the build above: runners are assigned in order, and a waiting job must
+  # not take the runner that its own build needs.
+  installed-tex-tests-intel:
+    name: Integration tests (macos-15-intel, installed-tex)
+    if: inputs.runner_arch != 'arm64'
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    env:
+      CI_TARGET_ARCH: X64
+      TESTS: integration
+      SUITE: installed-tex
+    steps: *run-intel-tests
 
   performance-diagnostics:
     name: Release diagnostics (${{ inputs.performance_profile || 'quick' }})

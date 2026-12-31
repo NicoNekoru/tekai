@@ -140,6 +140,7 @@ fn bundled_runner_reuses_pgf_figures_without_publishing_whole_document_state() {
         let previous_hash = fs::read(out_dir.join("main-figure0.md5")).unwrap();
         let previous_figure = fs::read(&figure0).unwrap();
         let edited_source = source.replace("blue, thick", "green, thick");
+        wait_until_newer_than(&figure0);
         fs::write(&main, &edited_source).unwrap();
         let edited = build(&options).expect("edited bundled PGF picture build failed");
         assert!(!edited.skipped, "{mode}: {edited:#?}");
@@ -161,17 +162,7 @@ fn bundled_runner_reuses_pgf_figures_without_publishing_whole_document_state() {
         let stable_hash = fs::read(out_dir.join("main-figure0.md5")).unwrap();
         let stable_recorder = fs::read(out_dir.join("main.fls")).unwrap();
         let previous_figure = fs::read(&figure0).unwrap();
-        // Older make versions compare mtimes at whole-second resolution.
-        // Wait only until this edit is distinguishable from the last figure.
-        let earliest_edit =
-            fs::metadata(&figure0).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
-        if let Ok(delay) = earliest_edit.duration_since(std::time::SystemTime::now()) {
-            assert!(
-                delay <= std::time::Duration::from_secs(2),
-                "figure timestamp is unexpectedly ahead of the test clock: {delay:?}"
-            );
-            std::thread::sleep(delay);
-        }
+        wait_until_newer_than(&figure0);
         fs::write(&child_input, "\\colorlet{childfill}{red}\n").unwrap();
         let child_edited = build(&options).expect("edited PGF child dependency build failed");
         assert!(!child_edited.skipped, "{mode}: {child_edited:#?}");
@@ -190,6 +181,21 @@ fn bundled_runner_reuses_pgf_figures_without_publishing_whole_document_state() {
         assert_eq!(fs::read(out_dir.join("main.fls")).unwrap(), stable_recorder);
         assert_ne!(fs::read(&figure0).unwrap(), previous_figure);
         assert_eq!(fs::read(&figure1).unwrap(), unchanged_figure);
+    }
+}
+
+/// Older make versions compare mtimes at whole-second resolution.
+/// Wait only until an edit is distinguishable from the last figure.
+#[cfg(unix)]
+fn wait_until_newer_than(figure: &Path) {
+    let earliest_edit =
+        fs::metadata(figure).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+    if let Ok(delay) = earliest_edit.duration_since(std::time::SystemTime::now()) {
+        assert!(
+            delay <= std::time::Duration::from_secs(2),
+            "figure timestamp is unexpectedly ahead of the test clock: {delay:?}"
+        );
+        std::thread::sleep(delay);
     }
 }
 

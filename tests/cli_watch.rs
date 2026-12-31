@@ -12,6 +12,14 @@ use serde_json::Value;
 
 const SOURCE: &str = "\\documentclass{article}\n\\begin{document}\n\\section{One}\\label{one}\nSee \\ref{one}. Marker.\n\\end{document}\n";
 
+/// Keep TeX busy for a second or more, so that a file changed just after a build
+/// starts is noticed before that build ends. The default suits an unoptimized
+/// engine. Set `TEKAI_TEST_STALL_STEPS` higher when testing an optimized one.
+fn stall() -> String {
+    let steps = std::env::var("TEKAI_TEST_STALL_STEPS").unwrap_or_else(|_| "600000".into());
+    format!("\\newcount\\n\\loop\\advance\\n by1\\ifnum\\n<{steps}\\repeat")
+}
+
 struct Watch {
     root: PathBuf,
     child: Child,
@@ -144,10 +152,7 @@ fn exact_watch_reports_each_result_and_keeps_the_last_good_pdf() {
 
 #[test]
 fn a_change_during_a_build_is_superseded_and_rebuilt() {
-    let slow = SOURCE.replace(
-        "Marker",
-        "\\newcount\\n\\loop\\advance\\n by1\\ifnum\\n<600000\\repeat First",
-    );
+    let slow = SOURCE.replace("Marker", &format!("{} First", stall()));
     let watch = Watch::start(&slow, &["--no-lint"]);
     assert_eq!(watch.built()["ok"], true);
     watch.save(&slow.replace("First", "Second"));
@@ -166,10 +171,7 @@ fn a_change_during_a_build_is_superseded_and_rebuilt() {
 
 #[test]
 fn an_error_in_a_half_replaced_source_is_not_reported_as_the_authors() {
-    let slow = SOURCE.replace(
-        "Marker",
-        "\\newcount\\n\\loop\\advance\\n by1\\ifnum\\n<600000\\repeat \\input{late}",
-    );
+    let slow = SOURCE.replace("Marker", &format!("{} \\input{{late}}", stall()));
     let watch = Watch::start(&slow, &["--no-lint"]);
     let late = watch.root.join("late.tex");
     assert_eq!(watch.built()["ok"], false, "late.tex does not exist yet");

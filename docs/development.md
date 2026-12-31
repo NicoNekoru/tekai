@@ -45,6 +45,9 @@ rustup run 1.89.0 cargo check -p tekai-engine --all-targets \
 python3 -B -m unittest discover -s tools -p 'test_*.py'
 ```
 
+CI runs these checks in parallel. See [Continuous integration](#continuous-integration)
+for how it divides them and how to reproduce one part locally.
+
 Use Python 3.13 for the macOS diagnostic and performance harnesses. Owned
 process-group cleanup requires `os.waitid` with `WNOWAIT`, which some system
 interpreters lack. The macOS jobs pin 3.13 and check those capabilities before
@@ -74,9 +77,48 @@ results establish different coverage.
 The `standalone_cli` target requires `standalone-binary` and executes the real
 standalone executable through a private controlling PTY. Its two tests check
 terminal input/output and SIGTERM cleanup of blocked pipe descendants. CI
-integration discovery enables required features per package and requires both
-tests to execute, rather than accepting a zero-test success. These are native
-CLI tests, separate from unit tests of the shared supervisor helper.
+enables that feature for its one workspace build and requires both tests to
+execute, rather than accepting a zero-test success. These are native CLI tests,
+separate from unit tests of the shared supervisor helper.
+
+### Continuous integration
+
+The core workflow aims to finish within five minutes. It uses
+[cargo-nextest](https://nexte.st), which runs every test in its own process.
+Tests that change environment variables or hold an in-process lock therefore
+still run in parallel. Nothing is retried. `.config/nextest.toml` lists the
+tests that need the machine to themselves.
+
+`tools/ci_tests.sh` divides the tests into three parts. Each test belongs to
+exactly one of them.
+
+| Part | Contents | Build |
+| --- | --- | --- |
+| `unit` | Library and binary unit tests | `dev` profile |
+| `bundled` | `cli_self_contained` with both large papers, `cli_texmf`, and the engine crate's tests | `ci` profile |
+| `installed-tex` | All other integration tests, and the real TeX reference gate | `ci` profile |
+
+`bundled` fails if it finds an installed TeX or if a test skips itself for a
+missing program. A new `tekai` test target joins `installed-tex`, whose log
+lists every test that skipped itself because BasicTeX lacks a program or package.
+
+The `ci` Cargo profile inherits `dev`, including debug assertions and overflow
+checks, but builds `tekai-engine` at `opt-level = 1`. Integration tests spend
+nearly all their time in the engine. The watch tests change files while TeX is
+busy, so CI raises `TEKAI_TEST_STALL_STEPS` to keep the faster engine busy for
+as long as an unoptimized one.
+
+Clippy and the minimum-toolchain check run on Linux for the macOS targets,
+which needs no Apple SDK. ARM Macs build the Intel tests, and Intel Macs only
+execute them. Doc tests run on ARM only. GitHub limits how many macOS jobs run
+at once, so prefer adding work to an existing job over adding another one.
+
+To reproduce one part locally, install cargo-nextest and run for example:
+
+```sh
+CI_REPORT_DIR=$(mktemp -d) tools/ci_tests.sh bundled --locked --workspace \
+  --features tekai-engine/standalone-binary --cargo-profile ci --test='*'
+```
 
 ### Invocation ownership
 
@@ -148,7 +190,7 @@ depending on a scheduled tool inheriting the user's terminal.
 Use fresh task-owned target directories for minimum-toolchain checks rather
 than mixing compiler versions in a development cache. Disable C and C++
 compilers with `CC=/usr/bin/false CXX=/usr/bin/false` for candidate checks.
-CI checks Rust 1.89 on ARM separately from the current-toolchain test matrix.
+CI checks Rust 1.89 for the ARM target separately from the current toolchain.
 Before pushing a benchmark-policy change, run the full paired gate below with
 actual locally built revisions, then run both hosted architectures. A local
 ARM pass cannot certify hosted Intel behavior. Keep this preflight's reports
@@ -186,8 +228,8 @@ Do not fix the random seed permanently in a property or discard a regression
 just because a later random run passes.
 
 The `cli_texmf` suite exercises native shared-tree lookup without installed TeX.
-CI runs it on macOS 15 ARM64 and Intel, then installs BasicTeX and runs its real
-reference gate with `TEKAI_REQUIRE_SYSTEM_TEX=1`. That gate fails rather than
+CI runs it on macOS 15 ARM64 and Intel without TeX, then runs its real reference
+gate with BasicTeX and `TEKAI_REQUIRE_SYSTEM_TEX=1`. That gate fails rather than
 skipping when `kpsewhich`, `pdflatex`, `mktexlsr`, or the CTAN `xspace` package
 is missing. It compares selected package/font filenames, path ordering, brace/tilde
 expansion, and database-only lookup, then compiles a real package with both
@@ -243,7 +285,7 @@ python3 tools/verify_bundled_papers.py --engine target/release/tekai
 ```
 
 The first command includes both large-paper builds with an empty `PATH`.
-CI runs it before installing optional compatibility tools. The second command
+CI runs it where no optional compatibility tools are installed. The second command
 uses Poppler and a small, checksum-pinned upstream pdfTeX reference extracted
 temporarily. The verifier checks the digest of both original TeX archives
 and unpacks a complete, independent tree for pdfTeX. It compares all pages
@@ -312,7 +354,8 @@ This moves compression to the Rust build and adds per-member overhead to
 the executable. Release builds use the default gzip level to limit the
 size of the embedded packs. Debug builds use fast compression to keep
 local rebuilds cheap. Both produce the same decoded archive and use the
-same lookup and verification code.
+same lookup and verification code. The compression crates are optimized in
+every profile, because the build script runs them on 140 MB of input.
 
 `runtime::input_root()` prefers an existing full installation. Otherwise
 it prepares `indexed-v1/texmf-<bundle-id>` with the filename database and

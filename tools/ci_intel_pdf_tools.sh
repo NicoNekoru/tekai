@@ -5,7 +5,7 @@ set -euo pipefail
 [[ "${RUNNER_ARCH:?}" == X64 && "$(uname -s)" == Darwin ]]
 work="$(mktemp -d "${RUNNER_TEMP:?}/tekai-pdf-tools.XXXXXX")"
 cd "$work"
-curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+curl --fail --silent --show-error --location --proto '=https' --retry 8 \
   --connect-timeout 15 --max-time 90 --output micromamba \
   https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-osx-64
 echo '0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324  micromamba' | shasum -a 256 -c -
