@@ -568,7 +568,8 @@ mod tests {
             drop(unrelated);
             assert_eq!(tcgetpgrp(io::stdin()).unwrap(), other);
             lease.restore().unwrap();
-            child.kill().unwrap();
+            // This also kills the child. Do not kill it separately first: macOS can
+            // refuse to signal a group whose only member is still exiting.
             signal_owned_group(other, Signal::KILL).unwrap();
             child.wait().unwrap();
         } else if mode == "unwind" {
@@ -787,6 +788,9 @@ mod tests {
                 {
                     break;
                 }
+                // Keep reading. On macOS a process cannot finish exiting while
+                // its terminal holds output that nobody has read.
+                self.collect();
                 assert!(
                     Instant::now() < deadline,
                     "fixture exit bound, {}",
@@ -818,6 +822,7 @@ mod tests {
                     {
                         break;
                     }
+                    let _ = self.master.read(&mut [0; 4096]);
                     thread::sleep(Duration::from_millis(5));
                 }
                 // The unreaped fixture reserves this group through cleanup.
