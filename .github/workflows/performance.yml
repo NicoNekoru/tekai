@@ -192,16 +192,36 @@ jobs:
           PERFORMANCE_REPORT_DIR: ${{ runner.temp }}/tekai-performance-tests
         run: |
           mkdir -p "$PERFORMANCE_REPORT_DIR"
+          # One process per module. Each supervises only processes it started.
           python3 -B - <<'PY' 2>&1 | tee "$PERFORMANCE_REPORT_DIR/runner-tests.log"
+          import os
+          import re
+          import subprocess
           import sys
-          import unittest
-          suite = unittest.defaultTestLoader.discover("tools", pattern="test_*.py")
-          count = suite.countTestCases()
-          if count == 0:
-              raise SystemExit("No diagnostic runner tests were discovered")
-          print(f"Discovered {count} diagnostic runner tests", flush=True)
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          sys.exit(0 if result.wasSuccessful() else 1)
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from pathlib import Path
+
+          def run(module):
+              return module, subprocess.run(
+                  [sys.executable, "-B", "-m", "unittest", "-v", module.stem],
+                  env={**os.environ, "PYTHONPATH": "tools"}, text=True,
+                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+          # The largest modules take longest, so start with those.
+          modules = sorted(Path("tools").glob("test_*.py"), key=lambda path: -path.stat().st_size)
+          total, failed = 0, []
+          with ThreadPoolExecutor(os.cpu_count()) as pool:
+              for done in as_completed([pool.submit(run, module) for module in modules]):
+                  module, result = done.result()
+                  print(f"===== {module.stem}\n{result.stdout}", flush=True)
+                  ran = re.search(r"^Ran (\d+) tests?", result.stdout, re.MULTILINE)
+                  count = int(ran[1]) if ran else 0
+                  total += count
+                  if result.returncode or not count:
+                      failed.append(module.stem)
+          print(f"Ran {total} diagnostic runner tests in {len(modules)} modules")
+          if failed or not total:
+              sys.exit(f"Failed or empty modules: {', '.join(failed) or 'none discovered'}")
           PY
 
       - name: Upload runner test logs
